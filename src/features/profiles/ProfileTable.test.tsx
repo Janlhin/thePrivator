@@ -291,6 +291,26 @@ describe("cookie health column", () => {
     expect(within(row).getByText("Not probed")).toBeInTheDocument();
   });
 
+  it("shows the countdown when an expiry is known but no probe has run", () => {
+    // The sidecar reads expiresAt from the cookie database and deliberately
+    // leaves the probe half null. A cell that answered "not probed" alone would
+    // hide the only fact it actually has.
+    const waiting = makeProfile({
+      name: "Waiting",
+      cookieHealth: {
+        expiresAt: "2030-01-01T00:00:00.000Z",
+        probedAt: null,
+        probeStatus: null,
+        probeFinalUrl: null,
+        loginPageMarkers: [],
+      },
+    });
+    renderTable({ rows: [{ profile: waiting, running: false }] });
+
+    const row = screen.getByRole("row", { name: /waiting/i });
+    expect(within(row).getByText(/days left · not probed/)).toBeInTheDocument();
+  });
+
   it("renders a health cell for every row in a multi-row table", () => {
     const expired = makeProfile({
       name: "Dying",

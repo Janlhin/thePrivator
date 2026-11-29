@@ -103,7 +103,11 @@ function healthPrimaryText(status: CookieHealthStatus, daysLeft: number | null):
     case "error":
       return t("Probe error");
     case "unknown":
-      return t("Not probed");
+      // A sidecar that filled the expiry but never probed still knows the
+      // countdown; showing "not probed" alone would hide the only fact on hand.
+      if (daysLeft === null) return t("Not probed");
+      if (daysLeft === 0) return t("Expires today · not probed");
+      return t("{days} days left · not probed", { days: daysLeft });
   }
 }
 
