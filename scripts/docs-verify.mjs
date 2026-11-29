@@ -200,7 +200,6 @@ function checkCodeBlocks(files) {
         continue;
       }
       const tokens = block.info.split(/\s+/).filter(Boolean);
-      const lang = tokens[0] || "";
       const markers = new Set(tokens.slice(1));
       const isRunnable = markers.has("runnable");
 
