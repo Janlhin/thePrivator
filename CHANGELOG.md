@@ -5,6 +5,43 @@ All notable changes to thePrivator will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-05
+
+Toolchain refresh, a limited Firefox engine, and the cookie-expiry column.
+
+### Added
+
+- Firefox profiles can be launched with `-profile` / `-no-remote`, use native authenticated SOCKS5, and read/write `cookies.sqlite`. Fingerprint and CDP surfaces are marked unavailable in the UI instead of silently doing nothing.
+- The profile table shows the soonest-expiring cookie as "N days left · not probed". The expiry comes from the profile's own Chromium or Firefox cookie database, so it needs no network access; probing itself stays unimplemented and is labelled as such.
+
+### Changed
+
+- The build moved off Deno onto npm alone; the desktop stack is Tauri 3 alpha with React 19, TypeScript 7 and Vite+.
+- CI gained a README-derived root whitelist gate, a script-baseline gate, a docs verifier, and a PR-template lint exception, so a failing `git ls-files` can no longer report a false green.
+
+### Fixed
+
+- Cookie countdown floors sub-day distances: a cookie that expired 30 minutes ago now reads as expired instead of "expires today".
+- Firefox keeps `SameSite=None` distinct from an unset attribute (nsICookie `NONE=0` versus `UNSET=256`).
+- Managed-debugging discovery survives psutil 6's `net_connections` rename while still supporting psutil 5.x.
+- `profiles.trash.purge` validates `storeRoot` instead of turning a missing parameter into an internal error.
+- A sync pull that cannot write its payload now rolls back: created profiles are removed, updated ones restore their previous identity, proxy, organization, launch settings and name.
+- Cookie-health reads no longer break the profile list when the vault is locked or a row is corrupt; the cache is locked and the SQL column name is whitelisted.
+- Generated proxy-auth extensions are owner-only on POSIX (0700 directory, 0600 files), since the config script carries the proxy password in clear text.
+- Profile launch arguments reject embedded whitespace, matching the launch-argument validator.
+- Linux packaging reports the container exit code and the last 40 log lines instead of aborting before its diagnostics run.
+- The S05 verifier reads the port from the address URL and copy availability from the button state instead of reading both from the same "State" row.
+- The cookie-bot dialog stops polling once its job is no longer running; proxy-exit metrics survive a partial status; the file picker reports a localized error outside Tauri.
+- The automation API releases its vault read lock before waiting for the child process.
+- Sidecar workers join their pipe readers with a bound and re-check the child before signalling its process group.
+- Diagnostic appends and retention trims are serialized across cloned stores.
+
+### Verified
+
+- `npm run verify` passes: 1101 tests, 16 markdown files.
+- `pytest tests` passes 1061 tests; the 9 local failures are Windows symlink privileges (`WinError 1314`) and do not reproduce on the Linux CI runner.
+- `cargo test --lib` passes 109 tests.
+
 ## [3.2.0] - 2026-10-13
 
 Promotes the validated 3.1.x iterations to the final 3.2 release.
