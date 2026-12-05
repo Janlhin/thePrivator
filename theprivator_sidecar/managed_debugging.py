@@ -25,8 +25,11 @@ def _owns_listener(process: psutil.Process, port: int) -> bool:
         return False
     for candidate in candidates:
         try:
-            # connections() supports the declared psutil >=5.9 dependency too.
-            connections = getattr(candidate, "net_connections", candidate.connections)(kind="tcp")
+            # psutil 6 renamed connections() to net_connections(); binding the
+            # attribute first keeps the old API as a real fallback instead of
+            # crashing on the missing method.
+            connector = getattr(candidate, "net_connections", None) or candidate.connections
+            connections = connector(kind="tcp")
             if any(
                 connection.status == psutil.CONN_LISTEN
                 and connection.laddr.port == port
@@ -34,7 +37,7 @@ def _owns_listener(process: psutil.Process, port: int) -> bool:
                 for connection in connections
             ):
                 return True
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+        except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError):
             continue
     return False
 
