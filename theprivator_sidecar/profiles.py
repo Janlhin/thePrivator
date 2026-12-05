@@ -1022,6 +1022,23 @@ class ProfileStore:
         """Profiles the ordinary list surfaces show: everything not in the trash."""
         return [profile for profile in profiles if not profile.is_trashed]
 
+    def _public_profile(self, profile: ProfileRecord) -> JsonObject:
+        """One profile as the UI sees it, plus the cookie expiry the table counts down.
+
+        The health section is attached here rather than in ``to_public_dict``: a
+        record does not know which store root it lives under, and the column is
+        meaningless without one.
+        """
+        payload = profile.to_public_dict()
+        # Imported in the body: cookie_health reads ProfileRecord from this
+        # module, so a module-level import would close a cycle.
+        from . import cookie_health
+
+        health = cookie_health.describe(self.store_root, profile)
+        if health is not None:
+            payload["cookieHealth"] = health
+        return payload
+
     def _collection_response(
         self,
         profiles: Sequence[ProfileRecord],
@@ -1039,11 +1056,11 @@ class ProfileStore:
         sorted_profiles = sort_profiles(self._live(profiles))
         response: JsonObject = {
             "storeVersion": STORE_VERSION,
-            "profiles": [item.to_public_dict() for item in sorted_profiles],
+            "profiles": [self._public_profile(item) for item in sorted_profiles],
             "count": len(sorted_profiles),
         }
         if profile is not None:
-            response["profile"] = profile.to_public_dict()
+            response["profile"] = self._public_profile(profile)
         if warnings is not None:
             response["warnings"] = warnings
         return response
