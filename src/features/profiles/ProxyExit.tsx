@@ -18,8 +18,8 @@ export function ProxyExit({
   state?: ProxyCheckState | undefined;
   onCheck?: (() => void) | undefined;
 }) {
-  const ip = state?.status === "done" ? state.result?.ipHiding.publicExitIp : null;
-  const location = state?.result?.ipHiding.publicExitLocation;
+  const ip = state?.status === "done" ? state.result?.ipHiding?.publicExitIp : null;
+  const location = state?.status === "done" ? state.result?.ipHiding?.publicExitLocation : null;
   const code = location?.countryCode;
   // Country names come from Intl, so they follow the interface language rather
   // than always arriving in English next to Chinese labels.
