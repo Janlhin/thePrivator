@@ -354,6 +354,8 @@ export const ZH: Readonly<Record<string, string>> = {
   "Session cookie": "会话 Cookie",
   "Expires today": "今天到期",
   "{days} days left": "剩余 {days} 天",
+  "Expires today · not probed": "今天到期 · 未探活",
+  "{days} days left · not probed": "剩余 {days} 天 · 未探活",
   "Probed {time}": "探活于 {time}",
   "Restore profile to check proxy": "恢复环境以检查代理",
   Launch: "启动",
