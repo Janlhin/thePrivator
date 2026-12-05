@@ -44,7 +44,13 @@ try {
   }
 
   $registeredFiles = @($tokens | Where-Object { $_ -notmatch '/' } | Sort-Object -Unique)
-  $rootFiles = @(& git ls-files | Where-Object { $_ -notmatch '/' } | Sort-Object -Unique)
+  # git failure must fail the gate: an empty list would otherwise read as "all clear".
+  $gitOutput = @(& git ls-files)
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "root whitelist: git ls-files failed (exit $LASTEXITCODE)" -ForegroundColor Red
+    exit 1
+  }
+  $rootFiles = @($gitOutput | Where-Object { $_ -notmatch '/' } | Sort-Object -Unique)
   $unregistered = @($rootFiles | Where-Object { $registeredFiles -notcontains $_ })
 
   Write-Host "README whitelist: $($registeredFiles.Count) root-level file entries"

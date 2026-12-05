@@ -37,6 +37,10 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location -LiteralPath $repoRoot
 try {
   $tracked = @(& git ls-files)
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "script baseline: git ls-files failed (exit $LASTEXITCODE)" -ForegroundColor Red
+    exit 1
+  }
 
   # --- Count 1: tracked `.cmd` / `.bat` files ----------------------------
   $cmdBat = @($tracked | Where-Object { $_ -match '\.(cmd|bat)$' })
