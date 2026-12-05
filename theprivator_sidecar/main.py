@@ -472,7 +472,14 @@ def dispatch_profile_request(request: SidecarRequest) -> JsonObject:
                 "id",
                 "Profile id is required.",
             )
-            return purge_profile(request.params["storeRoot"], profile_id)
+            return purge_profile(
+                require_string_param(
+                    request.params,
+                    "storeRoot",
+                    "A data directory is required.",
+                ),
+                profile_id,
+            )
         if request.method == "profiles.identity.applyPreset":
             profile_id = require_string_param(
                 request.params,
