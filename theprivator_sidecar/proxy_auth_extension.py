@@ -84,6 +84,10 @@ def generate_proxy_auth_extension(
         temp_dir = root / f".{profile_key}.{uuid.uuid4().hex}.tmp"
         _remove_path(temp_dir)
         temp_dir.mkdir(parents=False)
+        if os.name != "nt":
+            # The config script carries the proxy password in clear text; keep it
+            # owner-only instead of inheriting the umask (often 0022).
+            os.chmod(temp_dir, 0o700)
 
         _write_json(temp_dir / MANIFEST_NAME, _manifest())
         _write_text(temp_dir / CONFIG_SCRIPT_NAME, _config_script(config))
@@ -315,6 +319,8 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 def _write_text(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(path, 0o600)
 
 
 def _profile_key(profile_id: str) -> str:
