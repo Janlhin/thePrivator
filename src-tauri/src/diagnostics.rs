@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
+    sync::{Arc, Mutex},
 };
 use tauri::Manager;
 
@@ -44,6 +45,10 @@ pub enum DiagnosticPathError {
 #[derive(Debug, Clone)]
 pub struct DiagnosticStore {
     app_data_root: PathBuf,
+    /// Serializes append + trim. `trim_log` rewrites the file from a snapshot
+    /// taken after appending, so two writers interleaving lose each other's lines.
+    /// Arc keeps clones of the store sharing one lock.
+    write_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +81,10 @@ impl DiagnosticStore {
         if !app_data_root.is_absolute() {
             return Err(DiagnosticPathError::Relative);
         }
-        Ok(Self { app_data_root })
+        Ok(Self {
+            app_data_root,
+            write_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     pub fn log_path(&self) -> PathBuf {
@@ -118,6 +126,10 @@ impl DiagnosticStore {
         }
 
         let path = self.log_path();
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let result = (|| -> std::io::Result<()> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;

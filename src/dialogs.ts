@@ -76,8 +76,14 @@ export type { FileFilter };
 
 /** Choose multiple profile packages. */
 export async function pickFiles(title: string, filters?: FileFilter[]): Promise<string[]> {
-  const module = (await import("@tauri-apps/plugin-dialog")) as DialogModule;
-  if (!module.open) throw new Error(t("File picker unavailable."));
-  const selection = await module.open({ multiple: true, title, ...(filters ? { filters } : {}) });
-  return Array.isArray(selection) ? selection : typeof selection === "string" ? [selection] : [];
+  // Outside Tauri the dynamic import rejects with a module-loader error; callers
+  // already show a localized message, so normalize it here like pickSaveTarget.
+  try {
+    const module = (await import("@tauri-apps/plugin-dialog")) as DialogModule;
+    if (!module.open) throw new Error(t("File picker unavailable."));
+    const selection = await module.open({ multiple: true, title, ...(filters ? { filters } : {}) });
+    return Array.isArray(selection) ? selection : typeof selection === "string" ? [selection] : [];
+  } catch {
+    throw new Error(t("File picker unavailable."));
+  }
 }

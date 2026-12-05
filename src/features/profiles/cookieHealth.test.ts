@@ -44,6 +44,10 @@ describe("daysUntilExpiry", () => {
   it("rounds a same-day expiry down to zero", () => {
     expect(daysUntilExpiry("2026-06-01T12:00:00.000Z", NOW)).toBe(0);
   });
+
+  it("counts an expiry that passed less than a day ago as -1", () => {
+    expect(daysUntilExpiry("2026-05-31T23:30:00.000Z", NOW)).toBe(-1);
+  });
 });
 
 describe("matchesLoginUrl", () => {

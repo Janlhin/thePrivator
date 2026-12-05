@@ -18,6 +18,15 @@ def test_launch_args_carry_profile_dir_and_no_remote(tmp_path):
     assert args == [str(executable), "-profile", str(profile_dir), "-no-remote"]
 
 
+def test_samesite_mapping_keeps_none_and_unset_apart():
+    # 0 is nsICookie::SAMESITE_NONE, 256 is SAMESITE_UNSET. Sharing one slot
+    # silently downgraded SameSite=None cookies to "no attribute".
+    assert firefox._SAMESITE_TO_FX["no_restriction"] == 0
+    assert firefox._SAMESITE_TO_FX["unspecified"] == 256
+    assert firefox._FX_TO_SAMESITE[0] == "no_restriction"
+    assert firefox._FX_TO_SAMESITE[256] == "unspecified"
+
+
 def test_direct_proxy_yields_no_preferences():
     assert firefox.firefox_proxy_preferences({"proxyVersion": 1, "mode": "direct"}) == {}
 

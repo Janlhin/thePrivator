@@ -19,18 +19,23 @@ anything stranger degrades to "unknown" rather than breaking the profile list.
 from __future__ import annotations
 
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Union
 
 from . import chromium, cookies, engines
 from .profiles import ProfileRecord
+from .protocol import SidecarError
 
 # Re-reading a cookie database on every list refresh would put file I/O in the
 # path of a table redraw. A database only changes when a browser writes to it,
 # so its modification stamp is a sound cache key.
 _CACHE: dict[tuple[str, int, int], Optional[str]] = {}
 _CACHE_LIMIT = 256
+_CACHE_LOCK = threading.Lock()
+
+_EXPIRY_COLUMNS = frozenset({"expiry", "expires_utc"})
 
 
 def _iso_from_unix(value: Union[int, float]) -> str:
@@ -71,6 +76,10 @@ def _soonest_expiry(db_path: Path, column: str) -> Optional[str]:
     ``MIN`` over the expiry column is one indexed scan; parsing every row would
     copy values this feature never shows.
     """
+    # The column name is interpolated into SQL, so refuse anything but the two
+    # names this module itself chooses.
+    if column not in _EXPIRY_COLUMNS:
+        return None
     try:
         connection = sqlite3.connect(
             f"file:{db_path}?mode=ro",
@@ -89,18 +98,30 @@ def _soonest_expiry(db_path: Path, column: str) -> Optional[str]:
         connection.close()
     if row is None or row[0] is None:
         return None
-    stamp = int(row[0])
+    try:
+        stamp = int(row[0])
+    except (TypeError, ValueError, OverflowError):
+        return None
     if column == "expires_utc":
         unix = cookies.chrome_time_to_unix(stamp)
         if unix is None:
             return None
-        return _iso_from_unix(unix)
-    return _iso_from_unix(stamp)
+        stamp = unix
+    try:
+        return _iso_from_unix(stamp)
+    except (OverflowError, OSError, ValueError):
+        # A corrupted row can hold a timestamp no calendar can represent.
+        return None
 
 
 def earliest_expiry(store_root: Union[str, Path], profile: ProfileRecord) -> Optional[str]:
     """ISO timestamp of the soonest-expiring cookie, or None when unknown."""
-    db_path = _cookie_db_path(store_root, profile)
+    try:
+        db_path = _cookie_db_path(store_root, profile)
+    except SidecarError:
+        # A locked vault or an unreadable store must not take the profile list
+        # down with it; this column is optional data.
+        return None
     if db_path is None:
         return None
     try:
@@ -108,13 +129,15 @@ def earliest_expiry(store_root: Union[str, Path], profile: ProfileRecord) -> Opt
     except OSError:
         return None
     key = (str(db_path), stat.st_mtime_ns, stat.st_size)
-    if key in _CACHE:
-        return _CACHE[key]
+    with _CACHE_LOCK:
+        if key in _CACHE:
+            return _CACHE[key]
     column = "expiry" if profile.engine == engines.ENGINE_FIREFOX else "expires_utc"
     value = _soonest_expiry(db_path, column)
-    if len(_CACHE) >= _CACHE_LIMIT:
-        _CACHE.clear()
-    _CACHE[key] = value
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_LIMIT:
+            _CACHE.clear()
+        _CACHE[key] = value
     return value
 
 

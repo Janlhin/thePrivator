@@ -165,7 +165,11 @@ def _apply_pull_staged(
             revision=package.sync["revision"],
         )
         record = store.get(created["profile"]["id"])
-        _restore_payload(store_root, record, package)
+        try:
+            _restore_payload(store_root, record, package)
+        except Exception:
+            _discard_created_profile(store, store_root, record)
+            raise
         return ApplyOutcome(
             profile_id=record.id,
             name=record.name,
@@ -173,22 +177,29 @@ def _apply_pull_staged(
             kept_copy_at=kept_as,
         )
 
-    store.update_identity(profile_id, package.identity)
-    store.update_proxy(profile_id, package.proxy)
-    store.update_organization(profile_id, package.sync["organization"])
-    store.update_launch(profile_id, package.sync["launch"])
-    if existing.name != package.profile_name:
-        store.update(
-            profile_id,
-            unique_profile_name(
-                store.records(),
-                package.profile_name,
-                exclude_ids=frozenset({profile_id}),
-            ),
-        )
+    previous = store.get(profile_id)
+    try:
+        store.update_identity(profile_id, package.identity)
+        store.update_proxy(profile_id, package.proxy)
+        store.update_organization(profile_id, package.sync["organization"])
+        store.update_launch(profile_id, package.sync["launch"])
+        if existing.name != package.profile_name:
+            store.update(
+                profile_id,
+                unique_profile_name(
+                    store.records(),
+                    package.profile_name,
+                    exclude_ids=frozenset({profile_id}),
+                ),
+            )
 
-    record = store.get(profile_id)
-    _restore_payload(store_root, record, package)
+        record = store.get(profile_id)
+        _restore_payload(store_root, record, package)
+    except Exception:
+        # The record is committed before its bytes arrive; a failure here would
+        # otherwise leave this device advertising a revision it never wrote.
+        _restore_metadata(store, profile_id, previous)
+        raise
     return ApplyOutcome(profile_id=record.id, name=record.name, action="updated", kept_copy_at=kept_as)
 
 
@@ -217,3 +228,32 @@ def _restore_payload(store_root: Path | str, record: Any, package: Any) -> None:
     destination = Path(chromium.resolve_user_data_path(store_root, record))
     destination.mkdir(parents=True, exist_ok=True)
     package.restore_into(destination)
+
+
+def _discard_created_profile(store: ProfileStore, store_root: Path | str, record: Any) -> None:
+    """Best-effort undo for a freshly created profile whose bytes never landed."""
+    try:
+        shutil.rmtree(Path(chromium.resolve_user_data_path(store_root, record)), ignore_errors=True)
+    except Exception:  # pragma: no cover - rollback must not mask the original error
+        pass
+    try:
+        if not record.is_trashed:
+            store.delete(record.id)
+        store.purge(record.id)
+    except SidecarError:  # pragma: no cover - a stuck trashed record is purgable later
+        pass
+
+
+def _restore_metadata(store: ProfileStore, profile_id: str, previous: Any) -> None:
+    """Put the record fields back the way they were before a failed pull."""
+    for apply in (
+        lambda: store.update_identity(profile_id, previous.identity),
+        lambda: store.update_proxy(profile_id, previous.proxy),
+        lambda: store.update_organization(profile_id, previous.organization),
+        lambda: store.update_launch(profile_id, previous.launch),
+        lambda: store.update(profile_id, previous.name),
+    ):
+        try:
+            apply()
+        except SidecarError:  # pragma: no cover - keep trying the remaining fields
+            continue

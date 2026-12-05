@@ -555,16 +555,39 @@ export function validateAutomationApiStatusMetrics(metrics = {}, { phase = "pack
   };
 }
 
+async function automationCopyAvailable(driver) {
+  try {
+    const buttons = await driver.findElements(By.xpath("//button[normalize-space()='Copy access token']"));
+    for (const button of buttons) {
+      if (!(await button.isDisplayed())) continue;
+      const disabled = await button.getAttribute("disabled");
+      return disabled === null || disabled === "false" || disabled === "";
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 async function waitForAutomationApiRunningMetrics(driver, runtime, { timeoutMs = UI_WAIT_TIMEOUT_MS } = {}) {
   const started = Date.now();
   let lastMetrics = null;
   while (Date.now() - started < timeoutMs) {
+    // Each field has its own source: the address row carries both the URL and
+    // its port, while copy availability is the copy button's enabled state.
+    const address = await readMetricValue(driver, "Automation endpoint status", "Address");
+    let addressPort = "";
+    try {
+      addressPort = new URL(address).port;
+    } catch {
+      addressPort = "";
+    }
     lastMetrics = {
       lifecycle: await readMetricValue(driver, "Automation endpoint status", "State"),
-      loopbackUrl: await readMetricValue(driver, "Automation endpoint status", "Address"),
-      port: await readMetricValue(driver, "Automation endpoint status", "Address"),
+      loopbackUrl: address,
+      port: addressPort,
       scope: await readMetricValue(driver, "Automation endpoint status", "Reachable from"),
-      copyAvailable: await readMetricValue(driver, "Automation endpoint status", "State"),
+      copyAvailable: (await automationCopyAvailable(driver)) ? "yes" : "no",
     };
     try {
       const metrics = validateAutomationApiStatusMetrics(lastMetrics);
@@ -1944,8 +1967,8 @@ async function stopAutomationApiThroughUi(driver, runtime, port, { waitForListen
     "Automation API stopped UI metrics",
     async () => {
       const lifecycle = await readMetricValue(driver, "Automation endpoint status", "State");
-      const copyAvailable = await readMetricValue(driver, "Automation endpoint status", "State");
-      if (lifecycle === "stopped · stopped" && copyAvailable === "no") {
+      const copyAvailable = await automationCopyAvailable(driver);
+      if (lifecycle === "Stopped" && !copyAvailable) {
         return { lifecycle: "stopped", copyAvailable: false };
       }
       return null;

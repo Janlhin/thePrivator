@@ -95,7 +95,9 @@ export function daysUntilExpiry(expiresAt: string | null, now: Date = new Date()
   if (Number.isNaN(expiry.getTime())) {
     return null;
   }
-  return Math.trunc((expiry.getTime() - now.getTime()) / DAY_MS);
+  // Floor, not trunc: a cookie that expired 30 minutes ago must read as -1 day,
+  // otherwise trunc's -0 counts as "expires today" and the row stays healthy.
+  return Math.floor((expiry.getTime() - now.getTime()) / DAY_MS);
 }
 
 /** True when the URL points at a login destination by host or path keyword. */
