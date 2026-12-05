@@ -26,9 +26,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command as StdCommand, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
 use crate::sidecar::{SidecarProcessOutput, SidecarRunnerError};
 
 /// Idle workers kept warm. Beyond this they are dropped rather than pooled, so a
@@ -53,6 +52,8 @@ struct Worker {
     stdin: ChildStdin,
     stdout_rx: Receiver<String>,
     stderr_rx: Receiver<String>,
+    stdout_thread: JoinHandle<()>,
+    stderr_thread: JoinHandle<()>,
     /// Diagnostics that arrived too late for their own exchange.
     pending_stderr: String,
 }
@@ -82,14 +83,16 @@ impl Worker {
         // Both pipes are drained continuously by their own thread. Reading them
         // only on demand is what made the previous implementation deadlock once
         // a response outgrew the pipe buffer.
-        let stdout_rx = spawn_line_reader(stdout);
-        let stderr_rx = spawn_line_reader(stderr);
+        let (stdout_rx, stdout_thread) = spawn_line_reader(stdout);
+        let (stderr_rx, stderr_thread) = spawn_line_reader(stderr);
 
         Ok(Self {
             child,
             stdin,
             stdout_rx,
             stderr_rx,
+            stdout_thread,
+            stderr_thread,
             pending_stderr: String::new(),
         })
     }
@@ -156,27 +159,39 @@ impl Worker {
         // the fallback for a worker that is wedged.
         drop(self.stdin);
         let deadline = Instant::now() + WORKER_SHUTDOWN_GRACE;
+        let mut exited = false;
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
                 Ok(None) if Instant::now() >= deadline => break,
                 Ok(None) => thread::sleep(Duration::from_millis(10)),
                 Err(_) => break,
             }
         }
-        #[cfg(unix)]
-        unsafe {
-            // The group was created above with the child's PID as its ID.
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        if !exited && matches!(self.child.try_wait(), Ok(None)) {
+            #[cfg(unix)]
+            unsafe {
+                // SAFETY: the group id was created in `spawn` with this child's
+                // PID, and try_wait just confirmed it has not been reaped, so the
+                // id still names this worker's group rather than a recycled one.
+                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Readers exit on EOF once the pipes close; join bounded so a grandchild
+        // that inherited a pipe cannot hold the shutdown open forever.
+        join_bounded(self.stdout_thread, WORKER_SHUTDOWN_GRACE);
+        join_bounded(self.stderr_thread, WORKER_SHUTDOWN_GRACE);
     }
 }
 
-fn spawn_line_reader<R: std::io::Read + Send + 'static>(pipe: R) -> Receiver<String> {
+fn spawn_line_reader<R: std::io::Read + Send + 'static>(pipe: R) -> (Receiver<String>, JoinHandle<()>) {
     let (tx, rx): (Sender<String>, Receiver<String>) = mpsc::channel();
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let reader = BufReader::new(pipe);
         for line in reader.lines() {
             match line {
@@ -189,7 +204,16 @@ fn spawn_line_reader<R: std::io::Read + Send + 'static>(pipe: R) -> Receiver<Str
             }
         }
     });
-    rx
+    (rx, handle)
+}
+
+/// Wait at most `timeout` for a reader thread, then detach it.
+fn join_bounded(handle: JoinHandle<()>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Dropping an unfinished handle detaches the thread; it ends on EOF anyway.
 }
 
 /// Take everything currently queued, joined back into newline-terminated text.
