@@ -161,6 +161,10 @@ def normalize_launch(value: Any) -> JsonObject:
             raise _start_url_error("Launch arguments must be switches beginning with '--'.")
         if len(arg) > MAX_LAUNCH_ARG_LENGTH or _contains_control_characters(arg) or "\x00" in arg:
             raise _start_url_error("Launch arguments must be short, printable switches.")
+        # Chrome splits its own argv; a space would smuggle a second switch past
+        # the per-entry checks that launch_args.py already enforces.
+        if any(character.isspace() for character in arg):
+            raise _start_url_error("Launch arguments cannot contain whitespace.")
         normalized_args.append(arg)
 
     return {
