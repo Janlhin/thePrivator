@@ -8,7 +8,7 @@ Each platform packs its own Python runtime; builds cannot share that executable.
 
 | Event | Result |
 | --- | --- |
-| Push to `master` or a `3.*` branch | Publish a development prerelease after every required job succeeds |
+| Push to `main` or a `3.*` branch | Publish a development prerelease after every required job succeeds |
 | Push a `vX.Y.Z` tag | Publish a stable release; the tag must match the application version |
 | Push a version tag containing a prerelease suffix | Publish a prerelease and leave stable AUR unchanged |
 | PR changing release tooling | Build and test installers, without publishing |
