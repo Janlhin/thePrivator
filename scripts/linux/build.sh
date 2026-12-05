@@ -26,9 +26,18 @@ docker create --name "$container" -v "$project_root:/source:ro" "$builder" bash 
   sha256sum *.deb *.rpm *.AppImage > SHA256SUMS
 '
 trap 'docker rm -f "$container" >/dev/null' EXIT
+# Under `pipefail` and `set -e` a failing build aborted here (and the trap deleted
+# the container) before its exit code could be read, so the only diagnostics left
+# were docker's own. Capture the result instead, then report and copy artifacts.
+set +e
 docker start -a "$container"
-status=$(docker inspect --format '{{.State.ExitCode}}' "$container")
-if [ "$status" != 0 ]; then exit "$status"; fi
+set -e
+status=$(docker inspect --format '{{.State.ExitCode}}' "$container" 2>/dev/null || echo 1)
+if [ "$status" != 0 ]; then
+  echo "linux build failed (docker exit $status); last log lines:" >&2
+  docker logs --tail 40 "$container" >&2 || true
+  exit "$status"
+fi
 mkdir -p "$output"
 docker cp "$container:/work/artifacts/." "$output/"
 printf 'Linux packages: %s\n' "$output"
