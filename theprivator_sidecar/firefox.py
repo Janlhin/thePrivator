@@ -53,8 +53,11 @@ CREATE TABLE IF NOT EXISTS cookies (
 )
 """
 
-_SAMESITE_TO_FX = {"unspecified": 0, "no_restriction": 0, "lax": 1, "strict": 2}
-_FX_TO_SAMESITE = {0: "unspecified", 1: "lax", 2: "strict"}
+# nsICookie constants: NONE=0, LAX=1, STRICT=2, UNSET=256. Mapping
+# no_restriction and unspecified both onto 0 collapsed SameSite=None cookies
+# into "unset" and flipped their behaviour on the next launch.
+_SAMESITE_TO_FX = {"no_restriction": 0, "lax": 1, "strict": 2, "unspecified": 256}
+_FX_TO_SAMESITE = {0: "no_restriction", 1: "lax", 2: "strict", 256: "unspecified"}
 
 
 def build_firefox_launch_args(
