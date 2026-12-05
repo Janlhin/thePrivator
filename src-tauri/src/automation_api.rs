@@ -433,9 +433,13 @@ pub fn automation_api_start(
         )
     })?;
     let vault_state = app.state::<crate::sidecar::DesktopDataState>();
-    let vault_guard = vault_state.key.read().map_err(|_| bridge_error("VAULT_LOCKED", "Vault state unavailable."))?;
-    if store_root.join("vault.json").exists() && vault_guard.is_none() {
-        return Err(bridge_error("VAULT_LOCKED", "Unlock ThePrivator before starting automation."));
+    {
+        // Hold the lock only for the read: start_with_launcher waits seconds for
+        // the child, and a write (unlock/lock) must not queue behind that.
+        let vault_guard = vault_state.key.read().map_err(|_| bridge_error("VAULT_LOCKED", "Vault state unavailable."))?;
+        if store_root.join("vault.json").exists() && vault_guard.is_none() {
+            return Err(bridge_error("VAULT_LOCKED", "Unlock ThePrivator before starting automation."));
+        }
     }
     let launcher = TauriAutomationApiLauncher::new(app.clone());
     state.start_with_launcher(&launcher, store_root)
