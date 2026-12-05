@@ -65,16 +65,19 @@ export function CookieBotDialog({ profileId, profileName, onClose, onRefresh, on
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
+      let keepPolling = true;
       try {
         const status = await getCookieBotStatus(profileId);
+        const running = Boolean(status.job && ["queued", "running", "cancelling"].includes(status.job.status));
         if (!disposed) {
           setJob(status.job);
-          if (!status.job || !["queued", "running", "cancelling"].includes(status.job.status)) onRefresh();
+          if (!running) onRefresh();
         }
+        keepPolling = running;
       } catch (caught) {
         if (!disposed) setError(normalizeSidecarError(caught).message);
       }
-      if (!disposed) timer = setTimeout(() => void poll(), 1000);
+      if (!disposed && keepPolling) timer = setTimeout(() => void poll(), 1000);
     };
     timer = setTimeout(() => void poll(), 1000);
     return () => {
