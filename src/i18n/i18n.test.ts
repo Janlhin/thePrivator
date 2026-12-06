@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { currentLanguage, readPreference, resolve, writePreference } from "./language";
 import { t } from "./index";
 import { ZH } from "./messages/zh";
+import { ZH_LABELS } from "./messages/zh-labels";
 
 function placeholders(value: string): string[] {
   return [...value.matchAll(/\{(\w+)\}/g)].map((match) => match[1] ?? "").sort();
@@ -27,6 +28,25 @@ describe("the Chinese dictionary", () => {
     // to English here would look broken before the vault even opens.
     for (const key of ["Unlock", "Cancel", "Save", "Settings", "Profiles"]) {
       expect(ZH[key]).toBeTruthy();
+    }
+  });
+});
+
+describe("the data-driven label dictionary", () => {
+  it("keeps placeholders and has no empty translation", () => {
+    const empty = Object.entries(ZH_LABELS).filter(([, value]) => value.trim().length === 0);
+    const mismatched = Object.entries(ZH_LABELS).filter(([key, value]) => {
+      return placeholders(key).join(",") !== placeholders(value).join(",");
+    });
+    expect(empty.map(([key]) => key)).toEqual([]);
+    expect(mismatched.map(([key]) => key)).toEqual([]);
+  });
+
+  it("covers copy the interface looks up at render time", () => {
+    // Sidebar, table headers and the fingerprint form read their labels from
+    // data modules; a gap here shows English inside an otherwise Chinese window.
+    for (const key of ["All profiles", "Favorites", "Trash", "Platform", "Last launched", "User agent"]) {
+      expect(ZH_LABELS[key]).toBeTruthy();
     }
   });
 });
