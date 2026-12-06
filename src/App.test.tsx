@@ -26,7 +26,6 @@ vi.mock("./features/profiles/ProfileEditor", () => ({
 vi.mock("./windowControls", () => ({
   closeWindow: vi.fn(),
   minimizeWindow: vi.fn(),
-  startDragging: vi.fn(),
   toggleMaximizeWindow: vi.fn(),
 }));
 

@@ -1,6 +1,4 @@
-import type { MouseEvent } from "react";
-
-import { closeWindow, minimizeWindow, startDragging, toggleMaximizeWindow } from "../windowControls";
+import { closeWindow, minimizeWindow, toggleMaximizeWindow } from "../windowControls";
 import { useT } from "../i18n";
 import styles from "./WindowChrome.module.css";
 
@@ -8,28 +6,22 @@ import styles from "./WindowChrome.module.css";
  * The frameless title bar.
  *
  * The window controls sit OUTSIDE the drag region on purpose: a button inside it
- * would start a window drag on press instead of firing. WebKitGTK also does not
- * implement double-click-to-maximise for a custom chrome, so the drag region does
- * it explicitly.
+ * would start a window drag on press instead of firing.
+ *
+ * The drag region is declared with `data-tauri-drag-region="deep"` rather than a
+ * bare attribute plus a React mousedown handler. A bare attribute only drags on
+ * direct hits, so the logo and the title text were dead zones, and calling
+ * `startDragging()` from the handler duplicated Tauri's own invocation. On
+ * Windows the second call lands on a window already in its move loop and tao's
+ * `dragging` guard is left set, after which every later drag is ignored until the
+ * app restarts. One path, handled by Tauri, is the whole point of `deep`.
  */
 export function WindowChrome() {
   const t = useT();
-  const handleDragStart = (event: MouseEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || event.defaultPrevented) {
-      return;
-    }
-    void startDragging();
-  };
 
   return (
     <header className={styles.chrome} aria-label={t("ThePrivator window chrome")}>
-      <div
-        className={styles.dragRegion}
-        data-tauri-drag-region
-        aria-label={t("Window drag region")}
-        onMouseDown={handleDragStart}
-        onDoubleClick={() => void toggleMaximizeWindow()}
-      >
+      <div className={styles.dragRegion} data-tauri-drag-region="deep" aria-label={t("Window drag region")}>
         <img className={styles.mark} src="/favicon.svg" alt="" draggable={false} />
         <span className={styles.title}>ThePrivator</span>
       </div>
