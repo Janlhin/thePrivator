@@ -19,8 +19,15 @@ import {
   type LanguagePreference,
 } from "./language";
 import { ZH } from "./messages/zh";
+import { ZH_LABELS } from "./messages/zh-labels";
 
 export type TParams = Readonly<Record<string, string | number>>;
+
+/**
+ * The reviewed dictionary wins over the label supplement, so an entry that
+ * exists in both keeps the wording already checked there.
+ */
+const DICTIONARY: Readonly<Record<string, string>> = { ...ZH_LABELS, ...ZH };
 
 function interpolate(template: string, params?: TParams): string {
   if (params === undefined) {
@@ -34,7 +41,7 @@ function interpolate(template: string, params?: TParams): string {
 
 /** Translate one string. Unknown strings pass through unchanged. */
 export function t(template: string, params?: TParams): string {
-  const translated = currentLanguage() === "zh" ? ZH[template] : undefined;
+  const translated = currentLanguage() === "zh" ? DICTIONARY[template] : undefined;
   return interpolate(translated ?? template, params);
 }
 
