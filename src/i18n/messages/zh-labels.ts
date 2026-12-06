@@ -181,4 +181,21 @@ export const ZH_LABELS: Readonly<Record<string, string>> = {
   "Cloudflare trace": "Cloudflare 追踪",
   "AWS checkip": "AWS 出口 IP 检查",
   "WebRTC leak test": "WebRTC 泄漏检测",
+
+  // Empty profile lists
+  "No profiles yet. Create one to get started.": "还没有环境。新建一个开始使用吧。",
+  "No favorites yet. Star a profile to keep it here.": "还没有收藏。给环境加星标即可固定在这里。",
+  "No profile is running right now.": "当前没有正在运行的环境。",
+  "The trash is empty.": "回收站是空的。",
+
+  // Proxy validation messages
+  "Proxy protocol must be HTTP, HTTPS, SOCKS4, or SOCKS5.": "代理协议必须是 HTTP、HTTPS、SOCKS4 或 SOCKS5。",
+  "Proxy credentials contain invalid percent encoding.": "代理凭据包含无效的百分号编码。",
+  "Proxy host must be a valid host name or IP address.": "代理主机必须是有效的主机名或 IP 地址。",
+  "Proxy host must be a valid IPv6 address inside brackets.": "代理主机必须是方括号内的有效 IPv6 地址。",
+  "Proxy host must be a valid host name or IP address. Put IPv6 addresses in brackets.":
+    "代理主机必须是有效的主机名或 IP 地址。IPv6 地址请放在方括号内。",
+  "Proxy host is too long.": "代理主机过长。",
+  "Saved proxy mode is unsupported; choose Direct or Fixed server before checking or saving.":
+    "已保存的代理模式不受支持；请先选择直连或固定服务器，再检查或保存。",
 };
