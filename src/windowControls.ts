@@ -1,5 +1,4 @@
 type WindowControlHandle = {
-  startDragging?: () => void | Promise<void>;
   minimize?: () => void | Promise<void>;
   toggleMaximize?: () => void | Promise<void>;
   close?: () => void | Promise<void>;
@@ -22,10 +21,6 @@ async function runWindowControl(action: (windowHandle: WindowControlHandle) => v
     // Window controls are best-effort UI affordances. Outside Tauri, in tests, or
     // when a permission/API call is unavailable, keep the React tree usable.
   }
-}
-
-export function startDragging(): Promise<void> {
-  return runWindowControl((windowHandle) => windowHandle.startDragging?.());
 }
 
 export function minimizeWindow(): Promise<void> {

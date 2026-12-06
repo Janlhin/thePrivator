@@ -4,7 +4,6 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 const windowControlsMock = vi.hoisted(() => ({
   closeWindow: vi.fn(),
   minimizeWindow: vi.fn(),
-  startDragging: vi.fn(),
   toggleMaximizeWindow: vi.fn(),
 }));
 
@@ -80,13 +79,12 @@ describe("AppShell", () => {
     expect(windowControlsMock.closeWindow).toHaveBeenCalledTimes(1);
   });
 
-  it("maximizes on a double click, which WebKitGTK does not do for a custom chrome", () => {
+  it("declares the drag region as deep so the logo and title are draggable too", () => {
+    // A bare attribute only starts a drag on direct hits: the logo and the title
+    // text would be dead zones. `deep` lets Tauri answer for the whole subtree.
     renderShell();
-    windowControlsMock.toggleMaximizeWindow.mockClear();
 
-    fireEvent.doubleClick(screen.getByLabelText(/window drag region/i));
-
-    expect(windowControlsMock.toggleMaximizeWindow).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText(/window drag region/i)).toHaveAttribute("data-tauri-drag-region", "deep");
   });
 
   it("marks the destination matching the route as current", () => {
