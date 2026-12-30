@@ -14,6 +14,7 @@ from theprivator_sidecar.identity import curated_preset
 from theprivator_sidecar.profiles import ProfileStore
 from theprivator_sidecar.protocol import CHROMIUM_LAUNCH_FAILED, PROXY_AUTH_HELPER_FAILED, SidecarError
 from theprivator_sidecar.proxy import PROXY_VERSION
+from theprivator_sidecar import proxy_auth_extension
 from theprivator_sidecar.proxy_auth_extension import (
     CONFIG_GLOBAL_NAME,
     CONFIG_SCRIPT_NAME,
@@ -140,6 +141,26 @@ def test_authenticated_proxy_generates_redacted_auth_extension_artifact(tmp_path
     assert "usedChallenges.has(key)" in worker
     assert "authCredentials" in worker
     validate_proxy_auth_extension(artifact.extension_dir)
+
+
+def test_proxy_auth_generation_uses_versioned_sibling_when_old_dir_is_locked(tmp_path, monkeypatch):
+    proxy = authenticated_http_proxy("http")
+    plan = build_proxy_runtime_plan(proxy)
+    first = generate_proxy_auth_extension(tmp_path, "profile-id", proxy, plan)
+    original_remove = proxy_auth_extension._remove_path
+
+    def refuse_target_removal(path):
+        if path == first.extension_dir:
+            return False
+        return original_remove(path)
+
+    monkeypatch.setattr(proxy_auth_extension, "_remove_path", refuse_target_removal)
+
+    second = generate_proxy_auth_extension(tmp_path, "profile-id", proxy, plan)
+
+    assert second.extension_dir != first.extension_dir
+    assert second.extension_dir.is_dir()
+    validate_proxy_auth_extension(second.extension_dir)
 
 
 def test_proxy_auth_extension_rejects_mismatched_runtime_plan(tmp_path):

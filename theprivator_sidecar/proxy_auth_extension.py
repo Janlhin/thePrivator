@@ -21,6 +21,7 @@ from typing import Any, Mapping, Union
 from .protocol import JsonObject, PROXY_AUTH_HELPER_FAILED, SidecarError
 from .proxy import FIXED_SERVER_PROXY_MODE, PROXY_VERSION, normalize_proxy_config
 from .proxy_runtime import ProxyRuntimePlan, proxy_server_identifier
+from .storage_access import activity_lock
 
 MANIFEST_NAME = "manifest.json"
 CONFIG_SCRIPT_NAME = "proxy_auth_config.js"
@@ -74,42 +75,65 @@ def generate_proxy_auth_extension(
     runtime_plan: ProxyRuntimePlan,
 ) -> ProxyAuthExtensionArtifact:
     """Write a static MV3 proxy-auth helper for one credentialed HTTP(S) plan."""
-    temp_dir: Path | None = None
+    root = Path(extension_root)
     try:
-        config = _build_config(proxy, runtime_plan)
-        profile_key = _profile_key(profile_id)
-        root = Path(extension_root)
-        root.mkdir(parents=True, exist_ok=True)
-        target_dir = root / profile_key
-        temp_dir = root / f".{profile_key}.{uuid.uuid4().hex}.tmp"
-        _remove_path(temp_dir)
-        temp_dir.mkdir(parents=False)
-        if os.name != "nt":
-            # The config script carries the proxy password in clear text; keep it
-            # owner-only instead of inheriting the umask (often 0022).
-            os.chmod(temp_dir, 0o700)
-        elif not _restrict_windows_acl(temp_dir):
-            raise _extension_error()
+        with activity_lock(root, exclusive=True, check=False):
+            temp_dir: Path | None = None
+            try:
+                config = _build_config(proxy, runtime_plan)
+                profile_key = _profile_key(profile_id)
+                root.mkdir(parents=True, exist_ok=True)
+                target_dir = root / profile_key
+                temp_dir = root / f".{profile_key}.{uuid.uuid4().hex}.tmp"
+                _remove_path(temp_dir)
+                temp_dir.mkdir(parents=False)
+                if os.name != "nt":
+                    # The config script carries the proxy password in clear text; keep it
+                    # owner-only instead of inheriting the umask (often 0022).
+                    os.chmod(temp_dir, 0o700)
+                elif not _restrict_windows_acl(temp_dir):
+                    raise _extension_error()
 
-        _write_json(temp_dir / MANIFEST_NAME, _manifest())
-        _write_text(temp_dir / CONFIG_SCRIPT_NAME, _config_script(config))
-        _write_text(temp_dir / WORKER_SCRIPT_NAME, _worker_script())
-        validate_proxy_auth_extension(temp_dir)
+                _write_json(temp_dir / MANIFEST_NAME, _manifest())
+                _write_text(temp_dir / CONFIG_SCRIPT_NAME, _config_script(config))
+                _write_text(temp_dir / WORKER_SCRIPT_NAME, _worker_script())
+                validate_proxy_auth_extension(temp_dir)
 
-        _remove_path(target_dir)
-        os.replace(temp_dir, target_dir)
-        temp_dir = None
-        return ProxyAuthExtensionArtifact(
-            extension_dir=target_dir,
-            profile_key=profile_key,
-            files=[MANIFEST_NAME, CONFIG_SCRIPT_NAME, WORKER_SCRIPT_NAME],
-        )
+                if not _remove_path(target_dir):
+                    # Running browsers hold files in the old helper directory on
+                    # Windows; publish a versioned sibling instead of failing.
+                    target_dir = root / f"{profile_key}-{uuid.uuid4().hex[:12]}"
+                os.replace(temp_dir, target_dir)
+                temp_dir = None
+                _prune_versioned_extensions(root, profile_key, keep=target_dir)
+            except SidecarError:
+                _remove_path(temp_dir)
+                raise
+            except Exception as exc:
+                _remove_path(temp_dir)
+                raise _extension_error() from exc
     except SidecarError:
-        _remove_path(temp_dir)
         raise
     except Exception as exc:
-        _remove_path(temp_dir)
         raise _extension_error() from exc
+    return ProxyAuthExtensionArtifact(
+        extension_dir=target_dir,
+        profile_key=profile_key,
+        files=[MANIFEST_NAME, CONFIG_SCRIPT_NAME, WORKER_SCRIPT_NAME],
+    )
+
+
+def _prune_versioned_extensions(root: Path, profile_key: str, *, keep: Path, maximum: int = 3) -> None:
+    """Best-effort cleanup of superseded versioned helper directories."""
+    prefix = f"{profile_key}-"
+    candidates = [
+        entry
+        for entry in root.iterdir()
+        if entry.is_dir() and entry.name.startswith(prefix) and entry != keep
+    ]
+    candidates.sort(key=lambda entry: entry.stat().st_mtime, reverse=True)
+    for stale in candidates[maximum:]:
+        _remove_path(stale)
 
 
 def validate_proxy_auth_extension(extension_dir: Union[str, Path]) -> None:
@@ -485,16 +509,17 @@ def _contains_control_characters(value: str) -> bool:
     return any(ord(character) < 32 or ord(character) == 127 for character in value)
 
 
-def _remove_path(path: Path | None) -> None:
+def _remove_path(path: Path | None) -> bool:
     if path is None:
-        return
+        return False
     try:
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
         elif path.exists() or path.is_symlink():
             path.unlink()
+        return True
     except OSError:
-        return
+        return False
 
 
 def _extension_error() -> SidecarError:

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping, Union
 
 from .protocol import IDENTITY_EXTENSION_FAILED, JsonObject, SidecarError
+from .storage_access import activity_lock
 
 MANIFEST_NAME = "manifest.json"
 CONFIG_SCRIPT_NAME = "identity_config.js"
@@ -93,37 +94,62 @@ def generate_identity_extension(
 ) -> IdentityExtensionArtifact:
     """Write a static MV3 extension from a runtime plan or extension config."""
     temp_dir: Path | None = None
+    root = Path(extension_root)
     try:
-        config = _extract_extension_config(plan_or_config)
-        _validate_extension_config(config)
-        profile_key = _profile_key(profile_id)
-        root = Path(extension_root)
-        root.mkdir(parents=True, exist_ok=True)
-        target_dir = root / profile_key
-        temp_dir = root / f".{profile_key}.{uuid.uuid4().hex}.tmp"
-        _remove_path(temp_dir)
-        temp_dir.mkdir(parents=False)
+        with activity_lock(root, exclusive=True, check=False):
+            temp_dir: Path | None = None
+            try:
+                config = _extract_extension_config(plan_or_config)
+                _validate_extension_config(config)
+                profile_key = _profile_key(profile_id)
+                root.mkdir(parents=True, exist_ok=True)
+                target_dir = root / profile_key
+                temp_dir = root / f".{profile_key}.{uuid.uuid4().hex}.tmp"
+                _remove_path(temp_dir)
+                temp_dir.mkdir(parents=False)
 
-        _write_json(temp_dir / MANIFEST_NAME, _manifest())
-        _write_text(temp_dir / CONFIG_SCRIPT_NAME, _config_script(config))
-        _write_text(temp_dir / PROTECTOR_SCRIPT_NAME, _protector_script(config))
-        _write_text(temp_dir / BACKGROUND_SCRIPT_NAME, _background_script())
-        validate_identity_extension(temp_dir)
+                _write_json(temp_dir / MANIFEST_NAME, _manifest())
+                _write_text(temp_dir / CONFIG_SCRIPT_NAME, _config_script(config))
+                _write_text(temp_dir / PROTECTOR_SCRIPT_NAME, _protector_script(config))
+                _write_text(temp_dir / BACKGROUND_SCRIPT_NAME, _background_script())
+                validate_identity_extension(temp_dir)
 
-        _remove_path(target_dir)
-        os.replace(temp_dir, target_dir)
-        temp_dir = None
-        return IdentityExtensionArtifact(
-            extension_dir=target_dir,
-            profile_key=profile_key,
-            files=[MANIFEST_NAME, CONFIG_SCRIPT_NAME, PROTECTOR_SCRIPT_NAME, BACKGROUND_SCRIPT_NAME],
-        )
+                if not _remove_path(target_dir):
+                    # A running browser holds files in the old directory on
+                    # Windows. Publish a versioned sibling instead of deleting
+                    # live extension files or failing os.replace on a non-empty dir.
+                    target_dir = root / f"{profile_key}-{uuid.uuid4().hex[:12]}"
+                os.replace(temp_dir, target_dir)
+                temp_dir = None
+                _prune_versioned_extensions(root, profile_key, keep=target_dir)
+            except SidecarError:
+                _remove_path(temp_dir)
+                raise
+            except Exception as exc:
+                _remove_path(temp_dir)
+                raise _extension_error() from exc
     except SidecarError:
-        _remove_path(temp_dir)
         raise
     except Exception as exc:
-        _remove_path(temp_dir)
         raise _extension_error() from exc
+    return IdentityExtensionArtifact(
+        extension_dir=target_dir,
+        profile_key=profile_key,
+        files=[MANIFEST_NAME, CONFIG_SCRIPT_NAME, PROTECTOR_SCRIPT_NAME, BACKGROUND_SCRIPT_NAME],
+    )
+
+
+def _prune_versioned_extensions(root: Path, profile_key: str, *, keep: Path, maximum: int = 3) -> None:
+    """Best-effort cleanup of superseded versioned extension directories."""
+    prefix = f"{profile_key}-"
+    candidates = [
+        entry
+        for entry in root.iterdir()
+        if entry.is_dir() and entry.name.startswith(prefix) and entry != keep
+    ]
+    candidates.sort(key=lambda entry: entry.stat().st_mtime, reverse=True)
+    for stale in candidates[maximum:]:
+        _remove_path(stale)
 
 
 def validate_identity_extension(extension_dir: Union[str, Path]) -> None:
@@ -1068,16 +1094,17 @@ def _contains_control_characters(value: str) -> bool:
     return any(ord(character) < 32 for character in value)
 
 
-def _remove_path(path: Path | None) -> None:
+def _remove_path(path: Path | None) -> bool:
     if path is None:
-        return
+        return False
     try:
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
         elif path.exists() or path.is_symlink():
             path.unlink()
+        return True
     except OSError:
-        return
+        return False
 
 
 def _extension_error() -> SidecarError:

@@ -8,6 +8,7 @@ import pytest
 
 from theprivator_sidecar.identity import DEFAULT_REAL_IDENTITY, IDENTITY_VERSION, curated_preset, warnings_for_identity
 from theprivator_sidecar.protocol import IDENTITY_EXTENSION_FAILED, IDENTITY_INVALID, SidecarError
+from theprivator_sidecar import identity_extension
 from theprivator_sidecar.identity_extension import (
     BACKGROUND_SCRIPT_NAME,
     CONFIG_GLOBAL_NAME,
@@ -259,6 +260,27 @@ def test_extension_generation_writes_main_world_document_start_config_before_pro
         assert forbidden not in combined
     assert str(tmp_path) not in combined
     validate_identity_extension(artifact.extension_dir)
+
+
+def test_extension_generation_uses_versioned_sibling_when_old_dir_is_locked(tmp_path, monkeypatch):
+    """A running browser holding the old extension dir must not break regeneration."""
+    plan = build_identity_runtime_plan(curated_preset("windows-10-chrome-120"))
+    first = generate_identity_extension(tmp_path, "profile-id", plan)
+    original_remove = identity_extension._remove_path
+
+    def refuse_target_removal(path):
+        if path == first.extension_dir:
+            return False
+        return original_remove(path)
+
+    monkeypatch.setattr(identity_extension, "_remove_path", refuse_target_removal)
+
+    second = generate_identity_extension(tmp_path, "profile-id", plan)
+
+    assert second.extension_dir != first.extension_dir
+    assert second.extension_dir.is_dir()
+    assert first.extension_dir.is_dir()
+    validate_identity_extension(second.extension_dir)
 
 
 def test_extension_generation_replaces_stale_profile_directory_and_keeps_errors_redacted(tmp_path):
