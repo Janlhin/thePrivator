@@ -346,3 +346,75 @@ class TestLocks:
         second = make_lock("device-a", "Laptop A")
 
         assert first.nonce != second.nonce
+
+
+class TestKeyLimitAndOversizedObjects:
+    @pytest.mark.parametrize("key", ["profiles/abc\n", "profiles/a/b\n", "profiles/a/meta.json\n"])
+    def test_a_trailing_newline_does_not_pass_the_key_whitelist(self, store, key):
+        """Issue #133: Python's $ matches just before a trailing newline."""
+        with pytest.raises(SidecarError) as caught:
+            store.get(key)
+        assert caught.value.code == SYNC_ROOT_INVALID
+
+    def test_listing_skips_an_oversized_object_without_hashing_it(self, store, monkeypatch):
+        """Issue #114: a huge unrelated file in the shared folder must never
+        make plan() hash it in full."""
+        import theprivator_sidecar.sync.folder_store as folder_store
+
+        monkeypatch.setattr(folder_store, "MAX_OBJECT_BYTES", 64)
+        real_etag = FolderRemoteStore._etag
+
+        def guarded_etag(self, path):
+            assert path.name != "huge.bin", "an oversized object was hashed"
+            return real_etag(self, path)
+
+        monkeypatch.setattr(FolderRemoteStore, "_etag", guarded_etag)
+        store.put("profiles/a/meta.json", b"tiny", expected_etag=None)
+        (store.root / "huge.bin").write_bytes(b"x" * 100)
+
+        assert [entry.key for entry in store.list("")] == ["profiles/a/meta.json"]
+
+    def test_a_failed_health_probe_leaves_no_probe_behind(self, store, monkeypatch):
+        """Issue #141: a probe whose unlink fails must not leave debris."""
+        import theprivator_sidecar.sync.folder_store as folder_store
+
+        real_unlink = folder_store.Path.unlink
+        calls = {"count": 0}
+
+        def flaky_unlink(self, *args, **kwargs):
+            if self.name.startswith(".theprivator-write-probe-"):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise OSError(13, "Permission denied")
+            return real_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(folder_store.Path, "unlink", flaky_unlink)
+        health = store.health()
+
+        assert not health.writable
+        assert list(store.root.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows DACL restriction")
+def test_windows_objects_are_restricted_to_the_current_user(store):
+    """Issue #140: os.chmod(0o600) does not remove inherited ACEs on Windows."""
+    import subprocess
+
+    store.put("profiles/a/meta.json", b"payload", expected_etag=None)
+    path = store.root / "profiles/a/meta.json"
+    acl = subprocess.run(
+        ["icacls", str(path)], capture_output=True, text=True,
+        encoding="mbcs", errors="replace", check=True,
+    ).stdout
+    lines = acl.splitlines()
+    ace_lines = [lines[0][len(str(path)):].strip()] + [
+        line.strip() for line in lines[1:] if ":(" in line
+    ]
+    ace_lines = [line for line in ace_lines if line]
+    assert len(ace_lines) == 1, f"expected exactly one ACE, got {ace_lines}"
+    account = ace_lines[0].split(":(", 1)[0]
+    domain, _, user = account.partition("\\")
+    assert user.casefold() == os.environ["USERNAME"].casefold()
+    if domain:
+        assert domain.casefold() == os.environ.get("USERDOMAIN", "").casefold()
+    assert "(I)" not in ace_lines[0]

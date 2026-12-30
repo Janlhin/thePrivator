@@ -108,6 +108,11 @@ def payload_key(profile_id: str, revision: int, digest: str) -> str:
     return f"profiles/{profile_id}/payloads/{revision}-{digest[:16]}.tpkg"
 
 
+def _belongs_to_profile(key: str, profile_id: str) -> bool:
+    prefix = f"profiles/{profile_id}/payloads/"
+    return key.startswith(prefix) and key.endswith(".tpkg") and "/" not in key[len(prefix):]
+
+
 def parse_meta(raw: Optional[bytes], *, etag: Optional[str] = None) -> Optional[RemoteProfileMeta]:
     """Read one profile's remote metadata.
 
@@ -145,6 +150,8 @@ def parse_meta(raw: Optional[bytes], *, etag: Optional[str] = None) -> Optional[
         return None
     if key is not None and (not isinstance(key, str) or len(key) > 200):
         return None
+    if key is not None and not _belongs_to_profile(key, profile_id):
+        return None
     if not isinstance(record.get("trashed"), bool):
         return None
 
@@ -177,9 +184,9 @@ class SyncEngine:
     def state(self) -> SyncState:
         return self._state
 
-    def plan(self) -> list[ProfilePlan]:
+    def plan(self, *, remote_metadata: Optional[Mapping[str, RemoteProfileMeta]] = None) -> list[ProfilePlan]:
         local = _local_revisions(self._store)
-        remote = self.read_remote_metadata()
+        remote = self.read_remote_metadata() if remote_metadata is None else dict(remote_metadata)
 
         plans: list[ProfilePlan] = []
         for profile_id in sorted(set(local) | set(remote) | set(self._state.profiles)):
@@ -251,16 +258,17 @@ class SyncEngine:
         pointer are merely unreferenced, and the next push cleans them up.
         """
         key: Optional[str] = None
+        uploaded_key: Optional[str] = None
         if payload is not None:
             digest = hashlib.sha256(payload).hexdigest()
             key = payload_key(profile_id, revision, digest)
             existing = self._remote.get(key)
             if existing is None:
                 outcome = self._remote.put(key, payload, expected_etag=None)
-                if not outcome.ok:
-                    # Content-addressed, so losing this race means another device
-                    # wrote the identical bytes. Nothing to do.
-                    pass
+                if outcome.ok:
+                    uploaded_key = key
+                # Content-addressed, so losing this race means another device
+                # wrote the identical bytes. Nothing to do.
 
         meta = RemoteProfileMeta(
             profile_id=profile_id,
@@ -273,18 +281,31 @@ class SyncEngine:
         )
         outcome = self._remote.put(meta_key(profile_id), meta.to_bytes(), expected_etag=expected_etag)
         if not outcome.ok:
+            # An unreferenced payload from a lost CAS race would occupy one of
+            # the retained slots and could cause an older, still-referenced
+            # payload to be pruned by a later push.
+            if uploaded_key is not None:
+                self._remote.delete(uploaded_key)
             raise SidecarError(
                 code=SYNC_LOCK_HELD,
                 message="Another device updated this profile while it was being uploaded. Run sync again.",
             )
         return replace(meta, etag=outcome.etag)
 
-    def prune_payloads(self, profile_id: str, *, keep_key: Optional[str]) -> int:
+    def prune_payloads(
+        self,
+        profile_id: str,
+        *,
+        keep_key: Optional[str],
+        referenced_keys: Iterable[str] = (),
+    ) -> int:
         """Drop superseded payloads, newest kept.
 
         A few are kept rather than one: a device that has not synced in a while
         may still be pointing at an older revision, and deleting the bytes it is
-        about to pull turns a slow device into a broken one.
+        about to pull turns a slow device into a broken one. Payloads still
+        referenced by remote metadata or this device's sync state are never
+        deleted, regardless of their revision.
         """
         prefix = f"profiles/{profile_id}/payloads"
         entries = [entry for entry in self._remote.list(prefix) if entry.key.endswith(".tpkg")]
@@ -296,10 +317,19 @@ class SyncEngine:
             head = name.split("-", 1)[0]
             return int(head) if head.isdigit() else 0
 
+        protected = {key for key in referenced_keys if key}
+        if keep_key:
+            protected.add(keep_key)
         ordered = sorted(entries, key=lambda entry: revision_of(entry.key), reverse=True)
+        keep = set(protected)
+        for entry in ordered:
+            if len(keep) >= MAX_PAYLOADS_KEPT:
+                break
+            keep.add(entry.key)
+
         removed = 0
-        for entry in ordered[MAX_PAYLOADS_KEPT:]:
-            if entry.key == keep_key:
+        for entry in ordered:
+            if entry.key in keep:
                 continue
             if self._remote.delete(entry.key):
                 removed += 1
@@ -337,8 +367,18 @@ class SyncEngine:
 
     # -- payloads ----------------------------------------------------------
 
-    def fetch_payload(self, key: str) -> Optional[bytes]:
-        """Read one payload, or None when it has not arrived yet."""
+    def fetch_payload(self, key: str, *, expected_profile_id: Optional[str] = None) -> Optional[bytes]:
+        """Read one payload, or None when it has not arrived yet.
+
+        When the expected profile is known, the key must live under that
+        profile's payloads/ directory -- a tampered payloadKey in a shared
+        meta.json must never let profile P overwrite profile Q.
+        """
+        if expected_profile_id is not None and not _belongs_to_profile(key, expected_profile_id):
+            raise SidecarError(
+                code=SYNC_METADATA_INVALID,
+                message="The remote payload does not belong to this profile.",
+            )
         return self._remote.get(key)
 
     def remove_metadata(self, profile_id: str) -> bool:

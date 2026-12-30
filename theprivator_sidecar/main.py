@@ -29,6 +29,7 @@ from .protocol import (
     JsonObject,
     SIDECAR_VERSION,
     PROTOCOL_VERSION,
+    PROFILE_DELETE_FAILED,
     SidecarError,
     SidecarRequest,
     SuccessResponse,
@@ -382,9 +383,18 @@ def purge_profile(store_root: Any, profile_id: str) -> JsonObject:
     chromium.ensure_profile_stopped_for_portability(store_root, profile)
     profile_dir = chromium.resolve_user_data_path(store_root, profile).parent
 
-    result = store.purge(profile_id)
-    shutil.rmtree(profile_dir, ignore_errors=True)
-    return result
+    # Remove the bytes before dropping the record: a failed delete must leave
+    # the trashed profile intact rather than reporting a successful purge while
+    # the data is still on disk.
+    if profile_dir.exists():
+        try:
+            shutil.rmtree(profile_dir)
+        except OSError as error:
+            raise SidecarError(
+                code=PROFILE_DELETE_FAILED,
+                message=f"Profile data could not be removed: {error.strerror or 'unknown error'}.",
+            ) from error
+    return store.purge(profile_id)
 
 
 def dispatch_profile_request(request: SidecarRequest) -> JsonObject:

@@ -615,3 +615,41 @@ class TestNoSecretReachesTheSharedFolder:
         eng.acquire(created["id"], device_id="device-a", device_label="Laptop A")
 
         assert platform.node().encode() not in self._folder_bytes(shared)
+
+
+class TestOrphanPayloadAndCrossProfileGuards:
+    def test_a_lost_cas_removes_the_payload_that_was_just_uploaded(self, tmp_path, shared):
+        """Issue #136: an unreferenced payload from a failed push must not
+        occupy one of the retained slots and evict a still-needed old payload."""
+        store = device(tmp_path, "a")
+        created = store.create("Banking")["profile"]
+        eng = engine(store, shared, "device-a")
+        publish(eng, store, created["id"], "device-a")
+
+        before = {entry.key for entry in shared.list(f"profiles/{created['id']}/payloads")}
+        with pytest.raises(SidecarError):
+            eng.push_metadata(
+                profile_id=created["id"],
+                revision=2,
+                name="Banking",
+                device_id="device-a",
+                payload=b"orphan payload from a lost race",
+                trashed=False,
+                expected_etag="stale-etag",
+            )
+
+        after = {entry.key for entry in shared.list(f"profiles/{created['id']}/payloads")}
+        assert after == before
+
+    def test_metadata_pointing_into_another_profile_directory_is_ignored(self):
+        """Issue #115: a payloadKey must be under its own profile's payloads/."""
+        meta = RemoteProfileMeta(
+            profile_id="profile-p",
+            revision=2,
+            name="P",
+            updated_at="2026-01-01T00:00:00.000Z",
+            device_id="device-a",
+            payload_key="profiles/profile-q/payloads/2-abcdef0123456789.tpkg",
+            trashed=False,
+        )
+        assert parse_meta(meta.to_bytes()) is None

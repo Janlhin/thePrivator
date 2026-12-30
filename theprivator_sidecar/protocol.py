@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Tuple, Union
@@ -114,9 +115,30 @@ def make_detail_ref() -> str:
             return f"sidecar-{suffix}"
 
 
+def _strict_json_value(value: Any) -> Any:
+    """Replace non-finite floats so NDJSON output is always strict JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {key: _strict_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict_json_value(item) for item in value]
+    return value
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token}")
+
+
 def encode_ndjson(value: Mapping[str, Any]) -> str:
     """Serialize one response or diagnostic object as a compact NDJSON line."""
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return json.dumps(
+        _strict_json_value(value),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+        allow_nan=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -219,8 +241,8 @@ def parse_request_line(raw_line: str) -> SidecarRequest:
         )
 
     try:
-        parsed = json.loads(raw_line)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(raw_line, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
         raise SidecarError(
             code=INVALID_REQUEST,
             message="Request line must contain valid JSON.",
@@ -279,8 +301,8 @@ def diagnostic_event(
     """Build the single redacted structured stderr event for a request."""
     return {
         "event": "sidecar.request",
-        "requestId": _redact_log_value(request_id),
-        "method": _redact_log_value(method),
+        "requestId": _redact_log_value(request_id, kind="requestId"),
+        "method": _redact_log_value(method, kind="method"),
         "status": status,
         "durationMs": duration_ms,
         "errorCode": error_code,
@@ -319,14 +341,30 @@ def _extract_partial_context(parsed: Mapping[str, Any]) -> Tuple[Optional[Reques
 
 
 def _is_valid_request_id(value: Any) -> bool:
-    return value is None or isinstance(value, (str, int, float, bool))
+    if value is None or isinstance(value, (str, int, bool)):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
 
 
-def _redact_log_value(value: Any) -> Any:
-    if value is None or isinstance(value, (int, float, bool)):
+def _redact_log_value(value: Any, *, kind: str = "generic") -> Any:
+    # Imported lazily: diagnostics imports protocol for its type aliases.
+    from . import diagnostics
+
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
 
     if isinstance(value, str):
+        # The same path/credential heuristics that protect persisted diagnostics
+        # must protect stderr too; truncating alone lets a caller smuggle a
+        # path-shaped requestId or method into the diagnostic stream.
+        if not diagnostics._safe_short_string(value):
+            return "<redacted>"
+        if kind == "method" and not diagnostics._METHOD_PATTERN.fullmatch(value):
+            return "<redacted>"
         if len(value) <= 128:
             return value
         return f"{value[:125]}..."
