@@ -19,6 +19,9 @@ pub const PROFILES_CHANGED: &str = "theprivator://profiles-changed";
 /// Emitted when a browser may have started, stopped, or been reconciled away.
 pub const CHROMIUM_STATUS_CHANGED: &str = "theprivator://chromium-status-changed";
 
+/// Emitted when exit sealing failed and the app had to stay open.
+pub const VAULT_CLOSE_FAILED: &str = "theprivator://vault-close-failed";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeNotice {
@@ -58,6 +61,7 @@ mod tests {
         // The frontend subscribes by these exact strings.
         assert_eq!(PROFILES_CHANGED, "theprivator://profiles-changed");
         assert_eq!(CHROMIUM_STATUS_CHANGED, "theprivator://chromium-status-changed");
+        assert_eq!(VAULT_CLOSE_FAILED, "theprivator://vault-close-failed");
     }
 
     #[test]

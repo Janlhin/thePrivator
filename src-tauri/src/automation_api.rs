@@ -1,6 +1,8 @@
 use crate::sidecar::{
     bridge_error, SidecarCommandError, SIDECAR_EXTERNAL_BIN, SIDECAR_LOGICAL_NAME,
 };
+#[cfg(windows)]
+use crate::sidecar_pool::windows_job;
 use chrono::{SecondsFormat, Utc};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
@@ -8,8 +10,8 @@ use serde_json::Value;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::{
-    io::{BufRead, BufReader},
-    net::IpAddr,
+    io::{BufReader, Read},
+    net::{IpAddr, TcpListener},
     path::PathBuf,
     process::{Child, ChildStdout, Command as StdCommand, Stdio},
     sync::{mpsc, Mutex, MutexGuard},
@@ -293,6 +295,8 @@ impl AutomationApiSupervisor {
             }
         };
 
+        child.set_listening_port(readiness.port);
+
         let now = utc_now();
         state.phase = AutomationApiLifecyclePhase::Running;
         state.credential = Some(credential);
@@ -422,27 +426,37 @@ impl Drop for AutomationApiSupervisor {
 }
 
 #[tauri::command]
-pub fn automation_api_start(
+pub async fn automation_api_start(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AutomationApiSupervisor>,
 ) -> Result<AutomationApiStatusSnapshot, SidecarCommandError> {
-    let store_root = app.path().app_data_dir().map_err(|_| {
-        bridge_error(
-            AUTOMATION_API_CONFIGURATION_ERROR,
-            "The Tauri app data directory could not be resolved for the automation API.",
-        )
-    })?;
-    let vault_state = app.state::<crate::sidecar::DesktopDataState>();
-    {
-        // Hold the lock only for the read: start_with_launcher waits seconds for
-        // the child, and a write (unlock/lock) must not queue behind that.
-        let vault_guard = vault_state.key.read().map_err(|_| bridge_error("VAULT_LOCKED", "Vault state unavailable."))?;
+    // The readiness wait takes seconds; run it off the IPC main thread.
+    tokio::task::spawn_blocking(move || {
+        let store_root = app.path().app_data_dir().map_err(|_| {
+            bridge_error(
+                AUTOMATION_API_CONFIGURATION_ERROR,
+                "The Tauri app data directory could not be resolved for the automation API.",
+            )
+        })?;
+        let vault_state = app.state::<crate::sidecar::DesktopDataState>();
+        // Serialize against vault.lock so sealing cannot complete while an API
+        // start is still in flight (TOCTOU), while key.read() stays brief.
+        let _vault_io = vault_state.vault_io.lock().unwrap_or_else(|e| e.into_inner());
+        let vault_guard = vault_state.key.read().unwrap_or_else(|e| e.into_inner());
         if store_root.join("vault.json").exists() && vault_guard.is_none() {
             return Err(bridge_error("VAULT_LOCKED", "Unlock ThePrivator before starting automation."));
         }
-    }
-    let launcher = TauriAutomationApiLauncher::new(app.clone());
-    state.start_with_launcher(&launcher, store_root)
+        drop(vault_guard);
+        let supervisor = app.state::<AutomationApiSupervisor>();
+        let launcher = TauriAutomationApiLauncher::new(app.clone());
+        supervisor.start_with_launcher(&launcher, store_root)
+    })
+    .await
+    .map_err(|_| {
+        bridge_error(
+            AUTOMATION_API_CONFIGURATION_ERROR,
+            "Automation API start task could not be joined.",
+        )
+    })?
 }
 
 #[tauri::command]
@@ -460,10 +474,17 @@ pub fn automation_api_copy_token(
 }
 
 #[tauri::command]
-pub fn automation_api_stop(
-    state: tauri::State<'_, AutomationApiSupervisor>,
+pub async fn automation_api_stop(
+    app: tauri::AppHandle,
 ) -> Result<AutomationApiStatusSnapshot, SidecarCommandError> {
-    state.stop()
+    tokio::task::spawn_blocking(move || app.state::<AutomationApiSupervisor>().stop())
+        .await
+        .map_err(|_| {
+            bridge_error(
+                AUTOMATION_API_CONFIGURATION_ERROR,
+                "Automation API stop task could not be joined.",
+            )
+        })?
 }
 
 struct AutomationApiLaunchConfig {
@@ -494,6 +515,12 @@ trait AutomationApiChild: Send {
     ) -> Result<String, AutomationApiReadinessError>;
     fn try_wait(&mut self) -> Result<Option<i32>, ()>;
     fn kill(&mut self) -> Result<(), ()>;
+    fn set_listening_port(&mut self, _port: u16) {}
+    fn listening_port(&self) -> Option<u16> {
+        None
+    }
+    /// Close any process-tree containment handle before waiting for port release.
+    fn close_job(&mut self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -536,6 +563,8 @@ impl AutomationApiLauncher for TauriAutomationApiLauncher {
             .env(ENV_PORT, config.port.to_string())
             .env(ENV_STORE_ROOT, store_root)
             .env(ENV_TOKEN, config.credential)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -551,10 +580,24 @@ impl AutomationApiLauncher for TauriAutomationApiLauncher {
         let mut child = command
             .spawn()
             .map_err(|_| AutomationApiLaunchError::Spawn)?;
-        let stdout = child.stdout.take().ok_or(AutomationApiLaunchError::Spawn)?;
+        #[cfg(windows)]
+        let job = windows_job::JobGuard::assign(&child);
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                #[cfg(windows)]
+                drop(job);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AutomationApiLaunchError::Spawn);
+            }
+        };
         Ok(Box::new(StdAutomationApiChild {
             child,
             stdout: Some(stdout),
+            port: None,
+            #[cfg(windows)]
+            job,
         }))
     }
 }
@@ -562,6 +605,9 @@ impl AutomationApiLauncher for TauriAutomationApiLauncher {
 struct StdAutomationApiChild {
     child: Child,
     stdout: Option<ChildStdout>,
+    port: Option<u16>,
+    #[cfg(windows)]
+    job: Option<windows_job::JobGuard>,
 }
 
 impl AutomationApiChild for StdAutomationApiChild {
@@ -580,15 +626,40 @@ impl AutomationApiChild for StdAutomationApiChild {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            let result = reader.read_line(&mut line).map(|bytes| (bytes, line));
-            let _ = tx.send(result);
+            let mut chunk = [0_u8; 256];
+            let mut bytes = Vec::new();
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => {
+                        let _ = tx.send(if bytes.is_empty() {
+                            Err(AutomationApiReadinessError::ChildExited)
+                        } else {
+                            Ok(String::from_utf8_lossy(&bytes).into_owned())
+                        });
+                        return;
+                    }
+                    Ok(read) => {
+                        if let Some(newline) = chunk[..read].iter().position(|byte| *byte == b'\n') {
+                            bytes.extend_from_slice(&chunk[..newline]);
+                            let _ = tx.send(Ok(String::from_utf8_lossy(&bytes).into_owned()));
+                            return;
+                        }
+                        if bytes.len() + read > READINESS_MAX_BYTES {
+                            let _ = tx.send(Err(AutomationApiReadinessError::Malformed));
+                            return;
+                        }
+                        bytes.extend_from_slice(&chunk[..read]);
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Err(AutomationApiReadinessError::ChildExited));
+                        return;
+                    }
+                }
+            }
         });
 
         match rx.recv_timeout(timeout) {
-            Ok(Ok((0, _))) => Err(AutomationApiReadinessError::ChildExited),
-            Ok(Ok((_, line))) => Ok(line),
-            Ok(Err(_)) => Err(AutomationApiReadinessError::ChildExited),
+            Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(AutomationApiReadinessError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(AutomationApiReadinessError::ChildExited)
@@ -606,17 +677,47 @@ impl AutomationApiChild for StdAutomationApiChild {
     fn kill(&mut self) -> Result<(), ()> {
         #[cfg(unix)]
         {
-            let pgid = self.child.id() as libc::pid_t;
-            let group_kill = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            let child_kill = self.child.kill();
-            if group_kill == 0 || child_kill.is_ok() {
+            // Never group-kill a PGID that may already have been reaped and
+            // recycled by the OS.
+            let unreaped = matches!(self.child.try_wait(), Ok(None));
+            let group_kill = if unreaped {
+                let pgid = self.child.id() as libc::pid_t;
+                unsafe { libc::kill(-pgid, libc::SIGKILL) }
+            } else {
+                -1
+            };
+            let child_kill = if unreaped {
+                self.child.kill()
+            } else {
+                Ok(())
+            };
+            if group_kill == 0 || child_kill.is_ok() || !unreaped {
                 return Ok(());
             }
             return Err(());
         }
         #[cfg(not(unix))]
         {
-            self.child.kill().map_err(|_| ())
+            if matches!(self.child.try_wait(), Ok(None)) {
+                self.child.kill().map_err(|_| ())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn set_listening_port(&mut self, port: u16) {
+        self.port = Some(port);
+    }
+
+    fn listening_port(&self) -> Option<u16> {
+        self.port
+    }
+
+    fn close_job(&mut self) {
+        #[cfg(windows)]
+        {
+            self.job = None;
         }
     }
 }
@@ -753,15 +854,34 @@ fn reconcile_child_locked(state: &mut AutomationApiLifecycleState) {
 }
 
 fn stop_child(child: &mut dyn AutomationApiChild, timeout: Duration) -> Result<(), ()> {
-    let already_exited = child.try_wait()?.is_some();
-    let kill_result = child.kill();
-    if already_exited {
+    // A reaped PID/PGID can be recycled; never issue a group kill after
+    // try_wait has already confirmed the child exited.
+    if child.try_wait()?.is_some() {
+        child.close_job();
         return Ok(());
     }
+    let kill_result = child.kill();
     if kill_result.is_err() && child.try_wait()?.is_none() {
         return Err(());
     }
-    wait_until_stopped(child, timeout)
+    wait_until_stopped(child, timeout)?;
+    // Closing the Windows job terminates the Python grandchild; wait for the
+    // loopback listener to actually release before reporting success.
+    child.close_job();
+    if let Some(port) = child.listening_port() {
+        wait_for_port_release(port, timeout);
+    }
+    Ok(())
+}
+
+fn wait_for_port_release(port: u16, timeout: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < timeout {
+        if TcpListener::bind((AUTOMATION_API_HOST, port)).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn wait_until_stopped(child: &mut dyn AutomationApiChild, timeout: Duration) -> Result<(), ()> {
@@ -984,6 +1104,7 @@ mod tests {
                     killed: false,
                     exited: false,
                     kill_fails: false,
+                    kill_calls: 0,
                 })),
             }
         }
@@ -1002,6 +1123,7 @@ mod tests {
         killed: bool,
         exited: bool,
         kill_fails: bool,
+        kill_calls: usize,
     }
 
     enum FakeReadiness {
@@ -1041,6 +1163,7 @@ mod tests {
 
         fn kill(&mut self) -> Result<(), ()> {
             let mut state = self.state.lock().expect("child lock");
+            state.kill_calls += 1;
             if state.kill_fails {
                 return Err(());
             }
@@ -1257,5 +1380,15 @@ mod tests {
         child.set_kill_fails(false);
         let stopped = supervisor.stop().expect("retry stop succeeds");
         assert_eq!(stopped.status, AutomationApiLifecyclePhase::Stopped);
+
+        // An already-reaped child must never receive a group kill (#123).
+        let mut exited_child = FakeChild::new(FakeReadiness::Line(String::new()));
+        exited_child.handle().force_exit();
+        stop_child(&mut exited_child, STOP_TIMEOUT).expect("already exited child stops cleanly");
+        assert_eq!(
+            exited_child.state.lock().expect("child lock").kill_calls,
+            0,
+            "reaped PID must not be killed again"
+        );
     }
 }
