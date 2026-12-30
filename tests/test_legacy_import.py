@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -719,3 +720,51 @@ def test_flat_import_still_rejects_non_runtime_symlinks(tmp_path, link_path):
     profile = ProfileStore(app_root).list()["profiles"][0]
     assert snapshot_tree(app_root / profile["storage"]["userDataDir"]) == []
     assert snapshot_tree(root) == before
+
+
+def test_partial_import_corrects_stored_has_user_data_metadata(tmp_path, monkeypatch):
+    from theprivator_sidecar import legacy_import
+
+    legacy_root = tmp_path / "legacy"
+    app_root = tmp_path / "app"
+    write_config(legacy_root / "one", {"name": "Partial"})
+    user_data = legacy_root / "one" / "user-data"
+    user_data.mkdir(parents=True)
+    (user_data / "Cookies").write_bytes(b"synthetic cookie database")
+    candidate = scan_legacy_profiles(legacy_root, app_root)["candidates"][0]
+
+    monkeypatch.setattr(
+        legacy_import,
+        "_copy_user_data",
+        lambda source, destination: (_ for _ in ()).throw(legacy_import._copy_error()),
+    )
+    result = import_legacy_profiles(
+        legacy_root,
+        app_root,
+        [{"legacyId": candidate["legacyId"], "targetName": "Partial"}],
+    )
+    assert result["partialCount"] == 1
+    profile_id = result["outcomes"][0]["profileId"]
+    stored = ProfileStore(app_root).get(profile_id)
+    assert stored.metadata is not None
+    assert stored.metadata["hasUserData"] is False
+    assert [p["metadata"]["hasUserData"] for p in ProfileStore(app_root).list()["profiles"]] == [False]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not meaningful on this platform")
+def test_legacy_copy_tightens_file_and_directory_permissions(tmp_path):
+    from theprivator_sidecar import legacy_import
+
+    source = tmp_path / "user-data"
+    (source / "Default").mkdir(parents=True)
+    cookie_db = source / "Default" / "Cookies"
+    cookie_db.write_bytes(b"synthetic cookie database")
+    os.chmod(cookie_db, 0o644)
+    destination = tmp_path / "imported" / "user-data"
+
+    legacy_import._copy_user_data(source, destination)
+
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o700
+    assert stat.S_IMODE((destination / "Default").stat().st_mode) == 0o700
+    assert stat.S_IMODE((destination / "Default" / "Cookies").stat().st_mode) == 0o600
+

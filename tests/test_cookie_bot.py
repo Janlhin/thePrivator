@@ -81,16 +81,18 @@ class WorkerTests(unittest.TestCase):
     def test_failed_endpoint_discovery_closes_only_new_launch_when_requested(self):
         from unittest.mock import patch
         from types import SimpleNamespace
-        for close_after in (False, True):
-            with patch.object(cookie_bot.chromium, '_load_profile', return_value=SimpleNamespace()), \
-                 patch.object(cookie_bot.chromium, 'status', return_value={'profiles': []}), \
-                 patch.object(cookie_bot.chromium, 'launch_for_automation', return_value={'startedAt': 'original'}), \
-                 patch.object(cookie_bot.chromium, 'resolve_user_data_path', return_value='/synthetic'), \
-                 patch.object(cookie_bot.cdp, 'discover_devtools_endpoint', side_effect=SidecarError(code='CDP_FAILED', message='static')), \
-                 patch.object(cookie_bot, '_close_profile_if_same') as close:
-                with self.assertRaises(SidecarError):
-                    cookie_bot._connect_profile('root', 'profile', close_after)
-                self.assertEqual(close.call_count, int(close_after))
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix='theprivator-cookie-bot-test-') as root:
+            for close_after in (False, True):
+                with patch.object(cookie_bot.chromium, '_load_profile', return_value=SimpleNamespace()), \
+                     patch.object(cookie_bot.chromium, 'status', return_value={'profiles': []}), \
+                     patch.object(cookie_bot.chromium, 'launch_for_automation', return_value={'startedAt': 'original'}), \
+                     patch.object(cookie_bot.chromium, 'resolve_user_data_path', return_value='/synthetic'), \
+                     patch.object(cookie_bot.cdp, 'discover_devtools_endpoint', side_effect=SidecarError(code='CDP_FAILED', message='static')), \
+                     patch.object(cookie_bot, '_close_profile_if_same') as close:
+                    with self.assertRaises(SidecarError):
+                        cookie_bot._connect_profile(root, 'profile', close_after)
+                    self.assertEqual(close.call_count, int(close_after))
 
     def test_runner_bounds_crawl_and_closes_owned_tab(self):
         from unittest.mock import patch

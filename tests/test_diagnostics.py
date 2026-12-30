@@ -322,15 +322,16 @@ def test_legacy_import_outcome_diagnostics_are_persisted_per_failed_or_partial_i
 
 
 def test_lookup_skips_malformed_rows_and_retention_keeps_latest_records(tmp_path):
-    from theprivator_sidecar.diagnostics import MAX_LOG_LINES, append_events, lookup_by_detail_ref
+    from theprivator_sidecar.diagnostics import append_events, lookup_by_detail_ref
 
     store_root = tmp_path / "app-data"
     log_path = diagnostics_log_path(store_root)
     log_path.parent.mkdir(parents=True)
     log_path.write_text("not-json\n", encoding="utf-8")
 
+    # The retention contract keeps the 1000 most recent records.
     events = []
-    for index in range(MAX_LOG_LINES + 5):
+    for index in range(1005):
         detail_ref = f"sidecar-retention-{index:04x}"
         events.append(
             {
@@ -348,9 +349,9 @@ def test_lookup_skips_malformed_rows_and_retention_keeps_latest_records(tmp_path
 
     assert result["ok"] is True
     records = read_log_records(store_root)
-    assert len(records) == MAX_LOG_LINES
+    assert len(records) == 1000
     assert records[0]["detailRef"] == "sidecar-retention-0005"
-    assert records[-1]["detailRef"] == f"sidecar-retention-{MAX_LOG_LINES + 4:04x}"
+    assert records[-1]["detailRef"] == "sidecar-retention-03ec"
     assert lookup_by_detail_ref(store_root, "sidecar-retention-0000") == {
         "found": False,
         "logPath": "profile-store/diagnostics/events.jsonl",
@@ -389,3 +390,47 @@ def test_diagnostic_append_failure_does_not_replace_user_facing_command_error(tm
     assert all(str(store_root) not in json.dumps(diagnostic) for diagnostic in diagnostics)
     assert "Traceback" not in proc.stdout
     assert "Traceback" not in proc.stderr
+
+
+def test_concurrent_appends_and_trims_do_not_lose_records(tmp_path, monkeypatch):
+    import threading
+    import time
+    from theprivator_sidecar import diagnostics as diag_module
+
+    store_root = tmp_path / "app-data"
+    original_trim = diag_module._trim_log
+
+    def slow_trim(path):
+        time.sleep(0.01)
+        return original_trim(path)
+
+    monkeypatch.setattr(diag_module, "_trim_log", slow_trim)
+    refs = [f"sidecar-concurrent-{index:02d}" for index in range(8)]
+    outcomes = []
+
+    def writer(detail_ref):
+        outcomes.append(
+            diag_module.append_events(
+                store_root,
+                [
+                    {
+                        "event": "sidecar.request",
+                        "status": "error",
+                        "method": "profiles.get",
+                        "errorCode": "PROFILE_NOT_FOUND",
+                        "detailRef": detail_ref,
+                    }
+                ],
+            )
+        )
+
+    threads = [threading.Thread(target=writer, args=(ref,)) for ref in refs]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(outcomes) == len(refs)
+    assert all(outcome["ok"] for outcome in outcomes)
+    assert {record["detailRef"] for record in read_log_records(store_root)} == set(refs)
+

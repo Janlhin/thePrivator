@@ -341,13 +341,13 @@ def test_export_profile_package_writes_versioned_manifest_cookies_payload_and_re
 
     manifest, members = read_package(package_path)
     assert set(members) == {
-        MANIFEST_MEMBER,
-        COOKIE_MEMBER,
-        f"{PAYLOAD_PREFIX}Default/Preferences",
-        f"{PAYLOAD_PREFIX}Local State",
+        "manifest.json",
+        "cookies/theprivator-cookies.json",
+        "payload/Default/Preferences",
+        "payload/Local State",
     }
-    assert manifest["format"] == PACKAGE_FORMAT
-    assert manifest["version"] == PACKAGE_VERSION
+    assert manifest["format"] == "theprivator.profile-package"
+    assert manifest["version"] == 3
     assert manifest["profile"]["name"] == "Research"
     assert manifest["profile"]["proxy"] == {
         "proxyVersion": PROXY_VERSION,
@@ -358,8 +358,10 @@ def test_export_profile_package_writes_versioned_manifest_cookies_payload_and_re
     }
     assert manifest["profile"]["proxySummary"]["credentialState"] == "none"
     assert "credentials" not in json.dumps(manifest["profile"]["proxy"], sort_keys=True)
-    assert manifest["cookies"]["member"] == COOKIE_MEMBER
-    assert manifest["cookies"]["sha256"] == hashlib.sha256(members[COOKIE_MEMBER]).hexdigest()
+    assert manifest["cookies"]["member"] == "cookies/theprivator-cookies.json"
+    assert manifest["cookies"]["sha256"] == hashlib.sha256(
+        members["cookies/theprivator-cookies.json"]
+    ).hexdigest()
     assert manifest["payload"]["fileCount"] == 2
     for entry in manifest["payload"]["files"]:
         member = entry["member"]
@@ -984,3 +986,46 @@ def test_failed_profile_package_import_diagnostics_are_typed_correlated_and_reda
     for marker in forbidden_values:
         assert marker not in log_text
     assert_failed_import_left_no_state(store_root, temp_dirs)
+
+
+def test_tpkg_write_is_atomic_and_does_not_destroy_existing_backup(tmp_path, monkeypatch):
+    destination = tmp_path / "backup.tpkg"
+    destination.write_bytes(b"previous valid archive")
+    if os.name == "posix":
+        os.chmod(destination, 0o644)
+    manifest = minimal_manifest()
+    cookie_bytes = minimal_cookie_payload()
+
+    profile_package._write_package_archive(destination, manifest, cookie_bytes, [])
+    written = destination.read_bytes()
+    with zipfile.ZipFile(destination) as archive:
+        assert manifest["format"] == json.loads(archive.read(MANIFEST_MEMBER))["format"]
+    if os.name == "posix":
+        assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+    assert not list(tmp_path.glob(".*.tmp"))
+
+    def fail_zip(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(profile_package.zipfile, "ZipFile", fail_zip)
+    with pytest.raises(SidecarError) as error:
+        profile_package._write_package_archive(destination, manifest, cookie_bytes, [])
+    assert error.value.code == "PORTABILITY_PACKAGE_WRITE_FAILED"
+    assert destination.read_bytes() == written
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not meaningful on this platform")
+def test_imported_payload_copy_tightens_file_and_directory_permissions(tmp_path):
+    source = tmp_path / "staged"
+    (source / "Default").mkdir(parents=True)
+    payload = source / "Default" / "Cookies"
+    payload.write_bytes(b"synthetic cookie database")
+    os.chmod(payload, 0o644)
+    destination = tmp_path / "user-data"
+
+    profile_package._copy_prepared_payload(source, destination)
+
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o700
+    assert stat.S_IMODE((destination / "Default").stat().st_mode) == 0o700
+    assert stat.S_IMODE((destination / "Default" / "Cookies").stat().st_mode) == 0o600

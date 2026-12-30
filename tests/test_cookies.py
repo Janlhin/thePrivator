@@ -1,7 +1,9 @@
 """Cookie import regression tests using synthetic browser-export data only."""
 
 import json
+import os
 import sqlite3
+import stat
 
 import pytest
 
@@ -330,3 +332,103 @@ def test_browser_json_preserves_fractional_expiry_through_database(tmp_path, exp
     exported = json.loads(destination.read_text())
     assert exported[0]["expirationDate"] == expiry
     assert cookies._read_import_payload(destination).cookies[0].expires_unix == expiry
+
+
+def test_read_only_connection_escapes_hash_and_percent_in_path(tmp_path):
+    database = tmp_path / "weird#dir" / "pct%20dir" / "Cookies"
+    database.parent.mkdir(parents=True)
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, path TEXT)")
+        connection.execute("INSERT INTO cookies VALUES ('example.invalid', 'synthetic', '/')")
+    connection = cookies._connect_cookie_db(database, read_only=True)
+    try:
+        assert [tuple(row) for row in connection.execute("SELECT name FROM cookies")] == [
+            ("synthetic",)
+        ]
+        with pytest.raises(sqlite3.OperationalError):
+            connection.execute("CREATE TABLE should_not_exist (x INT)")
+    finally:
+        connection.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not meaningful on this platform")
+def test_cookie_export_is_atomic_and_private(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    profile = ProfileStore(root).create("Synthetic")["profile"]
+    source = tmp_path / "input.json"
+    source.write_text(json.dumps([browser_cookie(value="synthetic-secret")]), encoding="utf-8")
+    cookies.replace_cookies(root, profile["id"], source)
+
+    destination = tmp_path / "output.json"
+    destination.write_text("previous export", encoding="utf-8")
+    os.chmod(destination, 0o644)
+    cookies.export_cookies(root, profile["id"], destination, "json")
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+    assert json.loads(destination.read_text(encoding="utf-8"))[0]["value"] == "synthetic-secret"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+    def fail_replace(source_path, destination_path):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(cookies.os, "replace", fail_replace)
+    source.write_text(json.dumps([browser_cookie(value="different-secret")]), encoding="utf-8")
+    with pytest.raises(SidecarError) as error:
+        cookies.export_cookies(root, profile["id"], destination, "json")
+    assert error.value.code == "PORTABILITY_COOKIE_WRITE_FAILED"
+    assert destination.read_text(encoding="utf-8").find("different-secret") == -1
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_partitioned_cookie_rows_are_skipped_instead_of_widened(tmp_path):
+    root = tmp_path / "store"
+    profile = ProfileStore(root).create("Synthetic")["profile"]
+    database = root / profile["storage"]["userDataDir"] / "Default" / "Network" / "Cookies"
+    database.parent.mkdir(parents=True)
+    now = cookies.unix_time_to_chrome(1_900_000_000)
+    with sqlite3.connect(database) as connection:
+        connection.execute(cookies._CANONICAL_COOKIE_SCHEMA)
+        connection.executemany(
+            "INSERT INTO cookies (creation_utc, host_key, top_frame_site_key, name, value, "
+            "path, expires_utc, is_secure, is_httponly, last_access_utc) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)",
+            [
+                (now, "example.invalid", "", "synthetic", "global-value", "/", now, now),
+                (now, "example.invalid", "https://other.invalid", "synthetic", "partitioned-value", "/", now, now),
+            ],
+        )
+    destination = tmp_path / "output.json"
+    result = cookies.export_cookies(root, profile["id"], destination, "json")
+    assert result["exportedCount"] == 1
+    assert result["skippedCount"] == 1
+    assert {warning["code"]: warning["count"] for warning in result["warnings"]} == {
+        "COOKIE_ROW_UNSUPPORTED": 1
+    }
+    assert [cookie["value"] for cookie in json.loads(destination.read_text(encoding="utf-8"))] == [
+        "global-value"
+    ]
+
+
+@pytest.mark.parametrize(
+    "include_subdomains, expected_domain, expected_host_only",
+    [
+        ("FALSE", "example.invalid", True),
+        ("TRUE", ".example.invalid", False),
+    ],
+)
+def test_netscape_leading_dot_honors_host_only(
+    tmp_path, include_subdomains, expected_domain, expected_host_only
+):
+    source = tmp_path / "cookies.txt"
+    source.write_text(
+        f".example.invalid\t{include_subdomains}\t/\tFALSE\t1900000000\tsynthetic\tvalue\n",
+        encoding="utf-8",
+    )
+    parsed = cookies._read_import_payload(source).cookies[0]
+    assert parsed.domain == expected_domain
+    assert parsed.host_only is expected_host_only
+
+    root = tmp_path / "store"
+    profile = ProfileStore(root).create("Synthetic")["profile"]
+    cookies.replace_cookies(root, profile["id"], source)
+    database = root / profile["storage"]["userDataDir"] / "Default" / "Network" / "Cookies"
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT host_key FROM cookies").fetchall() == [(expected_domain,)]
