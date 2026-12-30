@@ -16,6 +16,7 @@ from .protocol import IDENTITY_EXTENSION_FAILED, JsonObject, SidecarError
 MANIFEST_NAME = "manifest.json"
 CONFIG_SCRIPT_NAME = "identity_config.js"
 PROTECTOR_SCRIPT_NAME = "identity_protector.js"
+BACKGROUND_SCRIPT_NAME = "identity_background.js"
 GENERATED_EXTENSIONS_DIR = "identity-extensions"
 CONFIG_GLOBAL_NAME = "__THEPRIVATOR_IDENTITY_CONFIG__"
 _SAFE_EXTENSION_MESSAGE = "Identity extension could not be prepared."
@@ -105,7 +106,8 @@ def generate_identity_extension(
 
         _write_json(temp_dir / MANIFEST_NAME, _manifest())
         _write_text(temp_dir / CONFIG_SCRIPT_NAME, _config_script(config))
-        _write_text(temp_dir / PROTECTOR_SCRIPT_NAME, _protector_script())
+        _write_text(temp_dir / PROTECTOR_SCRIPT_NAME, _protector_script(config))
+        _write_text(temp_dir / BACKGROUND_SCRIPT_NAME, _background_script())
         validate_identity_extension(temp_dir)
 
         _remove_path(target_dir)
@@ -114,7 +116,7 @@ def generate_identity_extension(
         return IdentityExtensionArtifact(
             extension_dir=target_dir,
             profile_key=profile_key,
-            files=[MANIFEST_NAME, CONFIG_SCRIPT_NAME, PROTECTOR_SCRIPT_NAME],
+            files=[MANIFEST_NAME, CONFIG_SCRIPT_NAME, PROTECTOR_SCRIPT_NAME, BACKGROUND_SCRIPT_NAME],
         )
     except SidecarError:
         _remove_path(temp_dir)
@@ -133,7 +135,8 @@ def validate_identity_extension(extension_dir: Union[str, Path]) -> None:
         manifest_path = root / MANIFEST_NAME
         config_path = root / CONFIG_SCRIPT_NAME
         protector_path = root / PROTECTOR_SCRIPT_NAME
-        if not manifest_path.is_file() or not config_path.is_file() or not protector_path.is_file():
+        background_path = root / BACKGROUND_SCRIPT_NAME
+        if not all(path.is_file() for path in (manifest_path, config_path, protector_path, background_path)):
             raise ValueError("generated extension files are incomplete")
 
         with manifest_path.open("r", encoding="utf-8") as handle:
@@ -144,15 +147,31 @@ def validate_identity_extension(extension_dir: Union[str, Path]) -> None:
 
         config_text = config_path.read_text(encoding="utf-8")
         protector_text = protector_path.read_text(encoding="utf-8")
-        if CONFIG_GLOBAL_NAME not in config_text or "Object.freeze" not in config_text:
-            raise ValueError("config script shape is invalid")
+        background_text = background_path.read_text(encoding="utf-8")
+        if "Object.freeze" not in protector_text or "const config = Object.freeze(" not in protector_text:
+            raise ValueError("protector script must bind config in its own closure")
+        combined = "\n".join((config_text, protector_text, background_text))
+        if f"globalThis.{CONFIG_GLOBAL_NAME}" in combined or f"window.{CONFIG_GLOBAL_NAME}" in combined:
+            raise ValueError("config must not be exposed on the page global")
         if "fetch(" in config_text or "config.json" in config_text:
             raise ValueError("config script must not fetch async config")
-        for required in ("Navigator.prototype", "Screen.prototype", "RTCPeerConnection"):
+        for required in (
+            "Navigator.prototype",
+            "Screen.prototype",
+            "RTCPeerConnection",
+            "getByteTimeDomainData",
+            "toBlob",
+            "convertToBlob",
+            "getTimezoneOffset",
+            "reportHookFailure",
+        ):
             if required not in protector_text:
                 raise ValueError("protector script shape is invalid")
-        _assert_no_forbidden_text(config_text)
-        _assert_no_forbidden_text(protector_text)
+        for required in ("chrome.scripting.executeScript", "about:blank", "data:"):
+            if required not in background_text:
+                raise ValueError("background script shape is invalid")
+        for text in (config_text, protector_text, background_text):
+            _assert_no_forbidden_text(text)
     except SidecarError:
         raise
     except Exception as exc:
@@ -308,6 +327,14 @@ def _validate_manifest(manifest: Mapping[str, Any]) -> None:
         raise _extension_error()
     if script.get("all_frames") is not True or script.get("match_about_blank") is not True:
         raise _extension_error()
+    background = manifest.get("background")
+    if not isinstance(background, Mapping) or background.get("service_worker") != BACKGROUND_SCRIPT_NAME:
+        raise _extension_error()
+    permissions = manifest.get("permissions")
+    if not isinstance(permissions, list) or not {"scripting", "webNavigation", "tabs"}.issubset(permissions):
+        raise _extension_error()
+    if manifest.get("host_permissions") != ["<all_urls>"]:
+        raise _extension_error()
 
 
 def _manifest() -> JsonObject:
@@ -316,6 +343,9 @@ def _manifest() -> JsonObject:
         "name": "thePrivator Identity Runtime",
         "version": "1.0.0",
         "description": "Applies sidecar-generated identity overrides.",
+        "background": {"service_worker": BACKGROUND_SCRIPT_NAME},
+        "permissions": ["scripting", "webNavigation", "tabs"],
+        "host_permissions": ["<all_urls>"],
         "content_scripts": [
             {
                 "matches": ["<all_urls>"],
@@ -331,39 +361,139 @@ def _manifest() -> JsonObject:
 
 
 def _config_script(config: Mapping[str, Any]) -> str:
-    encoded = json.dumps(config, ensure_ascii=True, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    """Keep the legacy config slot inert; the protector binds config in its closure.
+
+    Exposing a MAIN-world config object (even briefly or non-configurably) lets
+    a page read noise seeds, fake coordinates, and debug ports, and makes
+    repeated injection with a different config fail on redefinition.
+    """
+    del config
     return "\n".join(
         [
             "(() => {",
             "  'use strict';",
-            "  const deepFreeze = (value) => {",
-            "    if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;",
-            "    Object.freeze(value);",
-            "    for (const key of Object.keys(value)) deepFreeze(value[key]);",
-            "    return value;",
-            "  };",
-            f"  const config = deepFreeze({encoded});",
-            f"  Object.defineProperty(globalThis, '{CONFIG_GLOBAL_NAME}', {{",
-            "    value: config,",
-            "    enumerable: false,",
-            "    configurable: false,",
-            "    writable: false,",
-            "  });",
+            "  // Configuration is bound into the protector IIFE closure at generation time.",
+            "  // No page-visible global is created.",
+            "  Object.freeze({});",
             "})();",
             "",
         ]
     )
 
 
-def _protector_script() -> str:
+def _background_script() -> str:
+    """Inject identity scripts into top-level about:blank and data: documents."""
     return r"""
 (() => {
   'use strict';
 
-  const config = globalThis.__THEPRIVATOR_IDENTITY_CONFIG__ || {};
-  const seededRandom = (seed) => {
-    const x = Math.sin(Number(seed) || 0) * 10000;
-    return x - Math.floor(x);
+  const FILES = ['identity_config.js', 'identity_protector.js'];
+  const injected = new Map();
+
+  const isInjected = (tabId, frameId) => {
+    const key = tabId + ':' + frameId;
+    const seen = injected.get(key);
+    if (!seen) return false;
+    if (Date.now() - seen > 60000) {
+      injected.delete(key);
+      return false;
+    }
+    return true;
+  };
+
+  const markInjected = (tabId, frameId) => {
+    if (injected.size > 256) injected.clear();
+    injected.set(tabId + ':' + frameId, Date.now());
+  };
+
+  const needsInjection = (url) => {
+    if (typeof url !== 'string') return false;
+    return url === 'about:blank' || url.startsWith('about:blank?') || url.startsWith('about:blank#')
+      || url.startsWith('data:');
+  };
+
+  const inject = (tabId, frameId) => {
+    if (!chrome || !chrome.scripting || typeof chrome.scripting.executeScript !== 'function') return;
+    if (isInjected(tabId, frameId)) return;
+    markInjected(tabId, frameId);
+    try {
+      chrome.scripting.executeScript({
+        target: { tabId, frameIds: [frameId] },
+        world: 'MAIN',
+        files: FILES,
+      }, () => {
+        const error = chrome.runtime && chrome.runtime.lastError;
+        if (error && typeof error.message === 'string' && !error.message.includes('Cannot access contents')) {
+          console.warn('[theprivator] identity document injection unavailable');
+        }
+      });
+    } catch (_) {
+      injected.delete(tabId + ':' + frameId);
+    }
+  };
+
+  if (chrome && chrome.webNavigation && chrome.webNavigation.onCommitted) {
+    // No URL filter here: WebNavigation filters do not match data: schemes,
+    // so opaque navigations are checked in needsInjection instead.
+    chrome.webNavigation.onCommitted.addListener((details) => {
+      if (!needsInjection(details.url)) return;
+      inject(details.tabId, details.frameId);
+    });
+    chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+      injected.delete(details.tabId + ':' + details.frameId);
+    });
+  }
+
+  if (chrome && chrome.tabs && chrome.tabs.onUpdated) {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+      if (!needsInjection(changeInfo.url || (tab && tab.url))) return;
+      inject(tabId, 0);
+    });
+  }
+
+  if (chrome && chrome.tabs && chrome.tabs.onRemoved) {
+    chrome.tabs.onRemoved.addListener((tabId) => {
+      for (const key of injected.keys()) {
+        if (key.startsWith(tabId + ':')) injected.delete(key);
+      }
+    });
+  }
+})();
+""".lstrip()
+
+
+
+def _protector_script(config: Mapping[str, Any]) -> str:
+    encoded = json.dumps(config, ensure_ascii=True, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    return "\n".join(
+        [
+            r"""(() => {
+  'use strict';
+
+  const config = Object.freeze("""
+            + encoded
+            + r""");
+  const HOOK_BASE = Symbol.for('theprivator.identity.base');
+  const failures = [];
+  const HOOK_NAMES = new Set([
+    'platform', 'hardwareConcurrency', 'deviceMemory', 'userAgentData',
+    'languages', 'language', 'Intl.DateTimeFormat', 'Intl.DateTimeFormat.resolvedOptions',
+    'Intl.NumberFormat', 'Intl.NumberFormat.resolvedOptions', 'Date.getTimezoneOffset',
+    'width', 'height', 'availWidth', 'availHeight', 'colorDepth', 'pixelDepth',
+    'innerWidth', 'innerHeight', 'devicePixelRatio',
+    'canvas.toDataURL', 'canvas.toBlob', 'offscreen.convertToBlob', 'createImageBitmap',
+    'getParameter', 'readPixels',
+    'getFloatFrequencyData', 'getFloatTimeDomainData', 'getByteFrequencyData', 'getByteTimeDomainData',
+    'webrtc.block', 'webrtc.relay', 'geolocation.getCurrentPosition', 'geolocation.watchPosition',
+    'permissions.query', 'mediaDevices.enumerateDevices', 'fetch', 'XMLHttpRequest.open', 'WebSocket', 'statics',
+  ]);
+  const reportHookFailure = (name) => {
+    if (!HOOK_NAMES.has(name) || failures.length >= 16 || failures.includes(name)) return;
+    failures.push(name);
+    try { console.warn('[theprivator] identity hook unavailable: ' + name); } catch (_) {}
+  };
+  const safeHook = (name, apply) => {
+    try { apply(); } catch (_) { reportHookFailure(name); }
   };
   const maskFunction = (replacement, original) => {
     const nativeLike = typeof original === 'function' ? original : function () {};
@@ -373,19 +503,68 @@ def _protector_script() -> str:
         configurable: true,
       });
     } catch (_) {}
+    try {
+      Object.defineProperty(replacement, HOOK_BASE, { value: nativeLike, configurable: true });
+    } catch (_) {}
     return replacement;
   };
+  const baseFunction = (fn) => (fn && fn[HOOK_BASE]) || fn;
   const overrideGetter = (owner, property, value) => {
     if (value === undefined || value === null || !owner) return;
-    const descriptor = Object.getOwnPropertyDescriptor(owner, property);
-    const original = descriptor && descriptor.get ? descriptor.get : function () { return value; };
-    try {
+    safeHook(property, () => {
+      const descriptor = Object.getOwnPropertyDescriptor(owner, property);
+      const original = descriptor && descriptor.get
+        ? baseFunction(descriptor.get) : function () { return value; };
       Object.defineProperty(owner, property, {
         get: maskFunction(function () { return value; }, original),
         configurable: true,
         enumerable: descriptor ? descriptor.enumerable : true,
       });
-    } catch (_) {}
+    });
+  };
+  const hookMethod = (owner, property, name, build) => {
+    if (!owner) return;
+    safeHook(name, () => {
+      const descriptor = Object.getOwnPropertyDescriptor(owner, property);
+      const original = baseFunction(owner[property]);
+      if (typeof original !== 'function') return;
+      Object.defineProperty(owner, property, {
+        value: maskFunction(build(original), original),
+        writable: true,
+        configurable: true,
+        enumerable: descriptor ? descriptor.enumerable : false,
+      });
+    });
+  };
+  const noiseAt = (seed, index) => {
+    let hash = (Number(seed) || 0) ^ Math.imul(index + 1, 0x9e3779b1);
+    hash = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b);
+    hash = Math.imul(hash ^ (hash >>> 13), 0xc2b2ae35);
+    return ((hash ^ (hash >>> 16)) >>> 0) / 4294967296;
+  };
+  const copyStaticMembers = (target, source) => {
+    if (!source) return;
+    for (const key of Object.getOwnPropertyNames(source)) {
+      if (key === 'prototype' || key === 'length' || key === 'name') continue;
+      safeHook('statics', () => {
+        const descriptor = Object.getOwnPropertyDescriptor(source, key);
+        if (descriptor && typeof descriptor.value === 'function') {
+          const original = baseFunction(descriptor.value);
+          Object.defineProperty(target, key, {
+            ...descriptor,
+            value: maskFunction(function (...args) { return original.apply(source, args); }, original),
+          });
+        } else if (descriptor) {
+          Object.defineProperty(target, key, descriptor);
+        }
+      });
+    }
+    for (const symbol of Object.getOwnPropertySymbols(source)) {
+      safeHook('statics', () => {
+        const descriptor = Object.getOwnPropertyDescriptor(source, symbol);
+        if (descriptor) Object.defineProperty(target, symbol, descriptor);
+      });
+    }
   };
   const copyBrands = (brands) => Object.freeze((Array.isArray(brands) ? brands : []).map((brand) => Object.freeze({
     brand: String((brand && brand.brand) || ''),
@@ -431,15 +610,79 @@ def _protector_script() -> str:
     overrideGetter(navigatorPrototype, 'languages', Object.freeze([...localeConfig.languages]));
     overrideGetter(navigatorPrototype, 'language', localeConfig.languages[0]);
   }
+  const injectedFormatters = new WeakSet();
   if (localeConfig.locale || localeConfig.timezoneId) {
-    const originalResolvedOptions = globalThis.Intl && globalThis.Intl.DateTimeFormat && globalThis.Intl.DateTimeFormat.prototype && globalThis.Intl.DateTimeFormat.prototype.resolvedOptions;
-    if (typeof originalResolvedOptions === 'function') {
-      globalThis.Intl.DateTimeFormat.prototype.resolvedOptions = maskFunction(function (...args) {
-        const result = originalResolvedOptions.apply(this, args);
-        if (localeConfig.locale) result.locale = localeConfig.locale;
-        if (localeConfig.timezoneId) result.timeZone = localeConfig.timezoneId;
+    const IntlObject = globalThis.Intl;
+    const OriginalDateTimeFormat = baseFunction(IntlObject && IntlObject.DateTimeFormat);
+    const OriginalNumberFormat = baseFunction(IntlObject && IntlObject.NumberFormat);
+    safeHook('Intl.DateTimeFormat', () => {
+      if (typeof OriginalDateTimeFormat !== 'function') return;
+      const WrappedDateTimeFormat = maskFunction(function (locales, options) {
+        const nextOptions = Object.assign({}, options);
+        const injectTimezone = Boolean(localeConfig.timezoneId && nextOptions.timeZone === undefined);
+        const injectLocale = Boolean(localeConfig.locale && locales === undefined);
+        if (injectTimezone) nextOptions.timeZone = localeConfig.timezoneId;
+        if (injectLocale) locales = localeConfig.locale;
+        const instance = new OriginalDateTimeFormat(locales, nextOptions);
+        if (injectTimezone || injectLocale) injectedFormatters.add(instance);
+        return instance;
+      }, OriginalDateTimeFormat);
+      WrappedDateTimeFormat.prototype = OriginalDateTimeFormat.prototype;
+      Object.setPrototypeOf(WrappedDateTimeFormat, OriginalDateTimeFormat);
+      Object.defineProperty(IntlObject, 'DateTimeFormat', {
+        value: WrappedDateTimeFormat, writable: true, configurable: true, enumerable: false,
+      });
+    });
+    hookMethod(OriginalDateTimeFormat && OriginalDateTimeFormat.prototype, 'resolvedOptions',
+      'Intl.DateTimeFormat.resolvedOptions', (original) => function (...args) {
+        const result = original.apply(this, args);
+        if (injectedFormatters.has(this)) {
+          if (localeConfig.locale) result.locale = localeConfig.locale;
+          if (localeConfig.timezoneId) result.timeZone = localeConfig.timezoneId;
+        }
         return result;
-      }, originalResolvedOptions);
+      });
+    safeHook('Intl.NumberFormat', () => {
+      if (typeof OriginalNumberFormat !== 'function') return;
+      const WrappedNumberFormat = maskFunction(function (locales, options) {
+        const injectLocale = Boolean(localeConfig.locale && locales === undefined);
+        if (injectLocale) locales = localeConfig.locale;
+        const instance = new OriginalNumberFormat(locales, options);
+        if (injectLocale) injectedFormatters.add(instance);
+        return instance;
+      }, OriginalNumberFormat);
+      WrappedNumberFormat.prototype = OriginalNumberFormat.prototype;
+      Object.setPrototypeOf(WrappedNumberFormat, OriginalNumberFormat);
+      Object.defineProperty(IntlObject, 'NumberFormat', {
+        value: WrappedNumberFormat, writable: true, configurable: true, enumerable: false,
+      });
+    });
+    hookMethod(OriginalNumberFormat && OriginalNumberFormat.prototype, 'resolvedOptions',
+      'Intl.NumberFormat.resolvedOptions', (original) => function (...args) {
+        const result = original.apply(this, args);
+        if (injectedFormatters.has(this) && localeConfig.locale) result.locale = localeConfig.locale;
+        return result;
+      });
+    if (localeConfig.timezoneId && typeof OriginalDateTimeFormat === 'function') {
+      const timezoneFormatter = new OriginalDateTimeFormat(undefined, {
+        timeZone: localeConfig.timezoneId,
+        hourCycle: 'h23',
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+      });
+      hookMethod(globalThis.Date && globalThis.Date.prototype, 'getTimezoneOffset',
+        'Date.getTimezoneOffset', (original) => function (...args) {
+          const value = this instanceof Date ? this.getTime() : original.apply(this, args);
+          if (!Number.isFinite(value)) return original.apply(this, args);
+          const parts = timezoneFormatter.formatToParts(new Date(value));
+          const fields = {};
+          for (const part of parts) {
+            if (part.type !== 'literal') fields[part.type] = Number(part.value);
+          }
+          if (!Number.isFinite(fields.year) || !Number.isFinite(fields.hour)) return original.apply(this, args);
+          const asUtc = Date.UTC(fields.year, fields.month - 1, fields.day, fields.hour % 24, fields.minute, fields.second);
+          return Math.round((value - asUtc) / 60000);
+        });
     }
   }
 
@@ -457,65 +700,79 @@ def _protector_script() -> str:
   overrideGetter(windowPrototype, 'devicePixelRatio', screenConfig.pixelRatio);
 
   const canvasConfig = config.canvas || {};
-  if (canvasConfig.enabled && globalThis.HTMLCanvasElement && globalThis.CanvasRenderingContext2D) {
+  if (canvasConfig.enabled && globalThis.HTMLCanvasElement) {
     const seed = canvasConfig.noiseSeed || 1;
-    const addNoise = (imageData, seedBase) => {
+    const addNoise = (imageData) => {
       if (!imageData || !imageData.data) return imageData;
       const data = imageData.data;
       for (let i = 0; i < data.length; i += 4) {
-        const noise = Math.floor(seededRandom(seedBase + i) * 5) - 2;
-        data[i] = Math.max(0, Math.min(255, data[i] + noise));
-        data[i + 1] = Math.max(0, Math.min(255, data[i + 1] + noise));
-        data[i + 2] = Math.max(0, Math.min(255, data[i + 2] + noise));
+        for (let channel = 0; channel < 3; channel += 1) {
+          const noise = Math.floor(noiseAt(seed, i + channel) * 9) - 4;
+          data[i + channel] = Math.max(0, Math.min(255, data[i + channel] + noise));
+        }
       }
       return imageData;
     };
-    const originalGetImageData = CanvasRenderingContext2D.prototype.getImageData;
-    if (typeof originalGetImageData === 'function') {
-      CanvasRenderingContext2D.prototype.getImageData = maskFunction(function (...args) {
-        return addNoise(originalGetImageData.apply(this, args), seed);
-      }, originalGetImageData);
-    }
-    const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
-    if (typeof originalToDataURL === 'function') {
-      HTMLCanvasElement.prototype.toDataURL = maskFunction(function (...args) {
-        const context = this.getContext && this.getContext('2d');
-        if (context && typeof context.getImageData === 'function' && typeof context.putImageData === 'function') {
-          try {
-            const data = context.getImageData(0, 0, this.width, this.height);
-            context.putImageData(addNoise(data, seed), 0, 0);
-          } catch (_) {}
+    const noiseCopy = (source) => {
+      try {
+        if (!source || !source.width || !source.height) return source;
+        const isOffscreen = Boolean(globalThis.OffscreenCanvas && source instanceof globalThis.OffscreenCanvas);
+        let copy;
+        if (isOffscreen) {
+          copy = new globalThis.OffscreenCanvas(source.width, source.height);
+        } else {
+          const doc = globalThis.document;
+          if (!doc || typeof doc.createElement !== 'function') return source;
+          copy = doc.createElement('canvas');
+          copy.width = source.width;
+          copy.height = source.height;
         }
-        return originalToDataURL.apply(this, args);
-      }, originalToDataURL);
-    }
+        const context = copy.getContext && copy.getContext('2d');
+        if (!context || typeof context.drawImage !== 'function') return source;
+        context.drawImage(source, 0, 0);
+        const imageData = context.getImageData(0, 0, copy.width, copy.height);
+        context.putImageData(addNoise(imageData), 0, 0);
+        return copy;
+      } catch (_) {
+        return source;
+      }
+    };
+    hookMethod(globalThis.HTMLCanvasElement.prototype, 'toDataURL', 'canvas.toDataURL',
+      (original) => function (...args) { return original.apply(noiseCopy(this), args); });
+    hookMethod(globalThis.HTMLCanvasElement.prototype, 'toBlob', 'canvas.toBlob',
+      (original) => function (...args) { return original.apply(noiseCopy(this), args); });
+    hookMethod(globalThis.OffscreenCanvas && globalThis.OffscreenCanvas.prototype, 'convertToBlob',
+      'offscreen.convertToBlob',
+      (original) => function (...args) { return original.apply(noiseCopy(this), args); });
+    hookMethod(globalThis, 'createImageBitmap', 'createImageBitmap', (original) => function (source, ...rest) {
+      const isCanvas = (source instanceof globalThis.HTMLCanvasElement)
+        || (globalThis.OffscreenCanvas && source instanceof globalThis.OffscreenCanvas);
+      return original.call(this, isCanvas ? noiseCopy(source) : source, ...rest);
+    });
   }
 
   const webglConfig = config.webgl || {};
   const hookWebgl = (Constructor) => {
     if (!webglConfig.enabled || !Constructor || !Constructor.prototype) return;
-    const originalGetParameter = Constructor.prototype.getParameter;
-    if (typeof originalGetParameter === 'function') {
-      Constructor.prototype.getParameter = maskFunction(function (parameter) {
-        if ((parameter === 0x9245 || parameter === 0x1F00) && webglConfig.vendor) return webglConfig.vendor;
-        if ((parameter === 0x9246 || parameter === 0x1F01) && webglConfig.renderer) return webglConfig.renderer;
-        return originalGetParameter.call(this, parameter);
-      }, originalGetParameter);
-    }
-    const originalReadPixels = Constructor.prototype.readPixels;
-    if (typeof originalReadPixels === 'function') {
-      Constructor.prototype.readPixels = maskFunction(function (...args) {
-        const result = originalReadPixels.apply(this, args);
-        const pixels = args[6];
-        if (pixels && pixels.length && webglConfig.noiseSeed !== undefined) {
-          for (let i = 0; i < pixels.length; i += 4) {
-            const noise = Math.floor(seededRandom(webglConfig.noiseSeed + i) * 5) - 2;
-            pixels[i] = Math.max(0, Math.min(255, pixels[i] + noise));
+    hookMethod(Constructor.prototype, 'getParameter', 'getParameter', (original) => function (parameter) {
+      if ((parameter === 0x9245 || parameter === 0x1F00) && webglConfig.vendor) return webglConfig.vendor;
+      if ((parameter === 0x9246 || parameter === 0x1F01) && webglConfig.renderer) return webglConfig.renderer;
+      return original.call(this, parameter);
+    });
+    hookMethod(Constructor.prototype, 'readPixels', 'readPixels', (original) => function (...args) {
+      const result = original.apply(this, args);
+      const pixels = args[6];
+      if (pixels && pixels.length && webglConfig.noiseSeed !== undefined) {
+        const base = Number(webglConfig.noiseSeed) || 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          for (let channel = 0; channel < 3; channel += 1) {
+            const noise = Math.floor(noiseAt(base, i * 3 + channel) * 15) - 7;
+            pixels[i + channel] = Math.max(0, Math.min(255, pixels[i + channel] + noise));
           }
         }
-        return result;
-      }, originalReadPixels);
-    }
+      }
+      return result;
+    });
   };
   hookWebgl(globalThis.WebGLRenderingContext);
   hookWebgl(globalThis.WebGL2RenderingContext);
@@ -527,48 +784,62 @@ def _protector_script() -> str:
       if (!array || typeof array.length !== 'number') return array;
       for (let i = 0; i < array.length; i += 1) {
         const base = Number.isFinite(array[i]) ? array[i] : -100;
-        array[i] = base + ((seededRandom(seed + i) - 0.5) * 0.02);
+        array[i] = base + ((noiseAt(seed, i) - 0.5) * 0.02);
       }
       return array;
     };
     const addByteNoise = (array) => {
       if (!array || typeof array.length !== 'number') return array;
       for (let i = 0; i < array.length; i += 1) {
-        const noise = Math.floor(seededRandom(seed + i) * 5) - 2;
+        const noise = Math.floor(noiseAt(seed, i) * 9) - 4;
         array[i] = Math.max(0, Math.min(255, array[i] + noise));
       }
       return array;
     };
     const hookAnalyser = (methodName, mutator) => {
-      const original = AnalyserNode.prototype[methodName];
-      if (typeof original !== 'function') return;
-      AnalyserNode.prototype[methodName] = maskFunction(function (array) {
+      hookMethod(globalThis.AnalyserNode.prototype, methodName, methodName, (original) => function (array) {
         original.call(this, array);
         return mutator(array);
-      }, original);
+      });
     };
     hookAnalyser('getFloatFrequencyData', addFloatNoise);
     hookAnalyser('getFloatTimeDomainData', addFloatNoise);
     hookAnalyser('getByteFrequencyData', addByteNoise);
+    hookAnalyser('getByteTimeDomainData', addByteNoise);
   }
 
   const webrtcConfig = config.webrtc || {};
+  const makeBlockedError = () => {
+    if (typeof DOMException === 'function') return new DOMException('WebRTC unavailable', 'NotAllowedError');
+    const error = new Error('WebRTC unavailable');
+    error.name = 'NotAllowedError';
+    return error;
+  };
   if (webrtcConfig.policy === 'block') {
-    const makeBlockedError = () => {
-      if (typeof DOMException === 'function') return new DOMException('WebRTC unavailable', 'NotAllowedError');
-      const error = new Error('WebRTC unavailable');
-      error.name = 'NotAllowedError';
-      return error;
-    };
-    const BlockedPeerConnection = maskFunction(function () { throw makeBlockedError(); }, globalThis.RTCPeerConnection);
-    globalThis.RTCPeerConnection = BlockedPeerConnection;
-    globalThis.webkitRTCPeerConnection = BlockedPeerConnection;
+    safeHook('webrtc.block', () => {
+      const Original = globalThis.RTCPeerConnection;
+      const Blocked = maskFunction(function () { throw makeBlockedError(); }, Original);
+      if (Original) {
+        Blocked.prototype = Original.prototype;
+        Object.setPrototypeOf(Blocked, Original);
+        copyStaticMembers(Blocked, Original);
+      }
+      globalThis.RTCPeerConnection = Blocked;
+      if (globalThis.webkitRTCPeerConnection) globalThis.webkitRTCPeerConnection = Blocked;
+    });
   } else if (webrtcConfig.policy === 'disableNonProxiedUdp' && globalThis.RTCPeerConnection) {
-    const OriginalPeerConnection = globalThis.RTCPeerConnection;
-    globalThis.RTCPeerConnection = maskFunction(function (configuration, ...rest) {
-      const nextConfiguration = Object.assign({}, configuration || {}, { iceTransportPolicy: 'relay' });
-      return new OriginalPeerConnection(nextConfiguration, ...rest);
-    }, OriginalPeerConnection);
+    safeHook('webrtc.relay', () => {
+      const Original = globalThis.RTCPeerConnection;
+      const Relay = maskFunction(function (configuration, ...rest) {
+        const nextConfiguration = Object.assign({}, configuration || {}, { iceTransportPolicy: 'relay' });
+        return new Original(nextConfiguration, ...rest);
+      }, Original);
+      Relay.prototype = Original.prototype;
+      Object.setPrototypeOf(Relay, Original);
+      copyStaticMembers(Relay, Original);
+      globalThis.RTCPeerConnection = Relay;
+      if (globalThis.webkitRTCPeerConnection) globalThis.webkitRTCPeerConnection = Relay;
+    });
   }
 
   const geolocationConfig = config.geolocation;
@@ -594,44 +865,49 @@ def _protector_script() -> str:
       timestamp: Date.now(),
     });
 
-    const originalGetCurrent = navigator.geolocation.getCurrentPosition;
-    const originalWatch = navigator.geolocation.watchPosition;
-    navigator.geolocation.getCurrentPosition = maskFunction(function (onSuccess, onError, options) {
-      if (permission === 'block') {
-        if (typeof onError === 'function') onError(makeDeniedError());
-        return undefined;
-      }
-      if (permission === 'allow' && hasFixedPosition) {
-        if (typeof onSuccess === 'function') onSuccess(makePosition());
-        return undefined;
-      }
-      return originalGetCurrent.call(navigator.geolocation, onSuccess, onError, options);
-    }, originalGetCurrent);
-
-    navigator.geolocation.watchPosition = maskFunction(function (onSuccess, onError, options) {
-      if (permission === 'block') {
-        if (typeof onError === 'function') onError(makeDeniedError());
-        return 0;
-      }
-      if (permission === 'allow' && hasFixedPosition) {
-        if (typeof onSuccess === 'function') onSuccess(makePosition());
-        return 0;
-      }
-      return originalWatch.call(navigator.geolocation, onSuccess, onError, options);
-    }, originalWatch);
-
-    if (navigator.permissions && navigator.permissions.query) {
-      const originalQuery = navigator.permissions.query;
-      navigator.permissions.query = maskFunction(function (descriptor) {
-        if (descriptor && descriptor.name === 'geolocation' && permission !== 'prompt') {
-          return Promise.resolve({
-            state: permission === 'allow' ? 'granted' : 'denied',
-            onchange: null,
-          });
+    hookMethod(navigator.geolocation, 'getCurrentPosition', 'geolocation.getCurrentPosition',
+      (original) => function (onSuccess, onError, options) {
+        if (permission === 'block') {
+          if (typeof onError === 'function') onError(makeDeniedError());
+          return undefined;
         }
-        return originalQuery.call(navigator.permissions, descriptor);
-      }, originalQuery);
-    }
+        if (permission === 'allow' && hasFixedPosition) {
+          if (typeof onSuccess === 'function') onSuccess(makePosition());
+          return undefined;
+        }
+        return original.call(navigator.geolocation, onSuccess, onError, options);
+      });
+
+    hookMethod(navigator.geolocation, 'watchPosition', 'geolocation.watchPosition',
+      (original) => function (onSuccess, onError, options) {
+        if (permission === 'block') {
+          if (typeof onError === 'function') onError(makeDeniedError());
+          return 0;
+        }
+        if (permission === 'allow' && hasFixedPosition) {
+          if (typeof onSuccess === 'function') onSuccess(makePosition());
+          return 0;
+        }
+        return original.call(navigator.geolocation, onSuccess, onError, options);
+      });
+
+    const makePermissionStatus = (state) => {
+      const status = typeof globalThis.EventTarget === 'function'
+        ? new globalThis.EventTarget()
+        : Object.create(Object.prototype);
+      Object.defineProperties(status, {
+        state: { value: state, enumerable: true, configurable: true, writable: false },
+        onchange: { value: null, enumerable: true, configurable: true, writable: true },
+      });
+      return status;
+    };
+    hookMethod(navigator.permissions, 'query', 'permissions.query',
+      (original) => function (descriptor) {
+        if (descriptor && descriptor.name === 'geolocation' && permission !== 'prompt') {
+          return Promise.resolve(makePermissionStatus(permission === 'allow' ? 'granted' : 'denied'));
+        }
+        return original.call(navigator.permissions, descriptor);
+      });
   }
 
   const mediaConfig = config.mediaDevices;
@@ -672,10 +948,8 @@ def _protector_script() -> str:
       }
       return devices;
     };
-    navigator.mediaDevices.enumerateDevices = maskFunction(
-      function () { return Promise.resolve(buildDevices()); },
-      originalEnumerate,
-    );
+    hookMethod(navigator.mediaDevices, 'enumerateDevices', 'mediaDevices.enumerateDevices',
+      () => function () { return Promise.resolve(buildDevices()); });
   }
 
   const portsConfig = config.ports;
@@ -700,32 +974,34 @@ def _protector_script() -> str:
       return new Error('Failed to fetch');
     };
 
-    if (typeof fetch === 'function') {
-      const originalFetch = fetch;
-      globalThis.fetch = maskFunction(function (input, init) {
-        const target = typeof input === 'string' ? input : (input && input.url);
-        if (target && isBlockedTarget(target)) return Promise.reject(makeBlockedError());
-        return originalFetch.call(globalThis, input, init);
-      }, originalFetch);
-    }
-    if (globalThis.XMLHttpRequest) {
-      const originalOpen = globalThis.XMLHttpRequest.prototype.open;
-      globalThis.XMLHttpRequest.prototype.open = maskFunction(function (method, url, ...rest) {
+    hookMethod(globalThis, 'fetch', 'fetch', (original) => function (input, init) {
+      const target = typeof input === 'string' ? input : (input && input.url);
+      if (target && isBlockedTarget(target)) return Promise.reject(makeBlockedError());
+      return original.call(globalThis, input, init);
+    });
+    hookMethod(globalThis.XMLHttpRequest && globalThis.XMLHttpRequest.prototype, 'open',
+      'XMLHttpRequest.open', (original) => function (method, url, ...rest) {
         if (url && isBlockedTarget(url)) throw makeBlockedError();
-        return originalOpen.call(this, method, url, ...rest);
-      }, originalOpen);
-    }
-    if (typeof WebSocket === 'function') {
-      const OriginalWebSocket = WebSocket;
-      globalThis.WebSocket = maskFunction(function (url, protocols) {
+        return original.call(this, method, url, ...rest);
+      });
+    safeHook('WebSocket', () => {
+      const OriginalWebSocket = baseFunction(globalThis.WebSocket);
+      if (typeof OriginalWebSocket !== 'function') return;
+      const WrappedWebSocket = maskFunction(function (url, protocols) {
         if (url && isBlockedTarget(url)) throw makeBlockedError();
         return protocols === undefined ? new OriginalWebSocket(url) : new OriginalWebSocket(url, protocols);
       }, OriginalWebSocket);
-      globalThis.WebSocket.prototype = OriginalWebSocket.prototype;
-    }
+      WrappedWebSocket.prototype = OriginalWebSocket.prototype;
+      Object.setPrototypeOf(WrappedWebSocket, OriginalWebSocket);
+      copyStaticMembers(WrappedWebSocket, OriginalWebSocket);
+      globalThis.WebSocket = WrappedWebSocket;
+    });
   }
 })();
-""".lstrip()
+""".lstrip(),
+            "",
+        ]
+    )
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -812,6 +1088,8 @@ def _extension_error() -> SidecarError:
 
 
 __all__ = [
+    "BACKGROUND_SCRIPT_NAME",
+    "CONFIG_GLOBAL_NAME",
     "CONFIG_SCRIPT_NAME",
     "GENERATED_EXTENSIONS_DIR",
     "IdentityExtensionArtifact",

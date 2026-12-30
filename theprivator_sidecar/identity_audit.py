@@ -98,7 +98,7 @@ _RAW_AUDIT_CATALOG = (
         category="browserleaks",
         url="https://browserleaks.com/canvas",
         surfaces=("canvas",),
-        comparison_note="For noise mode, expect a stable per-profile altered signature rather than a known hash or universal score.",
+        comparison_note="For noise mode, expect a deterministic stable per-profile altered signature from an offscreen copy rather than a known hash or universal score; visible canvas pixels stay unchanged and toBlob agrees with toDataURL.",
     ),
     AuditPage(
         page_id="browserleaks-webgl",
@@ -114,7 +114,7 @@ _RAW_AUDIT_CATALOG = (
         category="browserleaks",
         url="https://browserleaks.com/webrtc",
         surfaces=("webrtc",),
-        comparison_note="For restricted policies, compare whether non-proxied UDP or local IP candidates are absent; external network behavior is checker-dependent.",
+        comparison_note="For restricted policies, compare whether non-proxied UDP or local IP candidates are absent; prototype and static members should remain intact, and external network behavior is checker-dependent.",
     ),
     AuditPage(
         page_id="pixelscan-fingerprint-check",
@@ -395,13 +395,13 @@ def _expected_rows_for_surface(identity: Mapping[str, Any], surface: str) -> lis
         canvas = _mapping(identity.get("canvas"))
         if canvas.get("mode") == "real":
             return [_row("canvas", "Canvas", "Real host canvas rendering signature.", "Use local proof as the app-side reference; public hashes are not stable contracts.")]
-        return [_row("canvas", "Canvas", "Stable per-profile altered signature from configured noise.", "Do not compare against a known hash; check that repeated visits with this profile remain stable.")]
+        return [_row("canvas", "Canvas", "Deterministic stable per-profile altered signature from an offscreen noise copy.", "Do not compare against a known hash; check that repeated exports with this profile remain stable and leave visible canvas pixels unchanged.")]
 
     if surface == "audio":
         audio = _mapping(identity.get("audio"))
         if audio.get("mode") == "real":
             return [_row("audio", "Audio", "Real host audio rendering signature.", "Use local proof as the app-side reference; public samples are not stable contracts.")]
-        return [_row("audio", "Audio", "Stable per-profile altered signature from configured noise.", "Do not compare against a known sample; check that repeated visits with this profile remain stable.")]
+        return [_row("audio", "Audio", "Deterministic stable per-profile altered signature from configured noise across analyser read methods.", "Do not compare against a known sample; check that repeated visits with this profile remain stable.")]
 
     if surface == "webgl":
         webgl = _mapping(identity.get("webgl"))
@@ -409,7 +409,7 @@ def _expected_rows_for_surface(identity: Mapping[str, Any], surface: str) -> lis
             return [_row("webgl", "WebGL", "Real host WebGL vendor and renderer values.", "Compare visible vendor and renderer strings when exposed.")]
         expected = f"vendor {_text(webgl.get('vendor'))}; renderer {_text(webgl.get('renderer'))}"
         if "noiseSeed" in webgl:
-            expected = f"{expected}; stable per-profile altered signature from configured noise"
+            expected = f"{expected}; stable per-profile altered signature from multi-channel configured noise"
         return [_row("webgl", "WebGL", expected, "Compare vendor and renderer strings; do not treat a fingerprint hash as a known expected value.")]
 
     if surface == "webrtc":

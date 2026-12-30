@@ -69,9 +69,11 @@ _ALLOWED_USER_AGENT_DATA_HIGH_ENTROPY_KEYS = {
     "platform",
     "platformVersion",
     "uaFullVersion",
+    "fullVersion",
     "fullVersionList",
     "brands",
     "mobile",
+    "wow64",
 }
 _SURFACE_LABELS = [
     "headers.userAgent",
@@ -86,6 +88,10 @@ _SURFACE_LABELS = [
     "target.initial.webgl",
     "target.initial.audio",
     "target.initial.webrtc",
+    "target.initial.permissions",
+    "target.initial.mediaDevices",
+    "target.initial.geolocation",
+    "target.initial.runtime",
     "target.new.browser.userAgent",
     "target.new.browser.userAgentData",
     "target.new.navigator",
@@ -95,6 +101,10 @@ _SURFACE_LABELS = [
     "target.new.webgl",
     "target.new.audio",
     "target.new.webrtc",
+    "target.new.permissions",
+    "target.new.mediaDevices",
+    "target.new.geolocation",
+    "target.new.runtime",
 ]
 
 PROOF_PAGE_HTML = """<!doctype html>
@@ -129,7 +139,9 @@ PROOF_COLLECTOR_SCRIPT = r"""
         'platform',
         'platformVersion',
         'uaFullVersion',
-        'fullVersionList'
+        'fullVersion',
+        'fullVersionList',
+        'wow64'
       ]);
       return {
         supported: true,
@@ -143,7 +155,7 @@ PROOF_COLLECTOR_SCRIPT = r"""
     }
   };
 
-  const collectCanvas = () => {
+  const collectCanvas = async () => {
     try {
       const canvas = document.createElement('canvas');
       canvas.width = 64;
@@ -157,12 +169,31 @@ PROOF_COLLECTOR_SCRIPT = r"""
       context.fillText('theprivator', 4, 18);
       const firstSignature = canvas.toDataURL().slice(0, 160);
       const secondSignature = canvas.toDataURL().slice(0, 160);
+      const pixelsBefore = Array.from(context.getImageData(0, 0, 1, 1).data);
+      const blobSignature = async () => {
+        const blob = await new Promise((resolve, reject) => canvas.toBlob(
+          (value) => (value ? resolve(value) : reject(new Error('blob unavailable'))), 'image/png'));
+        const buffer = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let hash = 2166136261;
+        for (let index = 0; index < bytes.length; index += 1) {
+          hash = Math.imul(hash ^ bytes[index], 16777619) >>> 0;
+        }
+        return hash.toString(16);
+      };
+      const blobFirst = await blobSignature();
+      const blobSecond = await blobSignature();
+      const pixelsAfter = Array.from(context.getImageData(0, 0, 1, 1).data);
       return {
         supported: true,
         signature: firstSignature,
         firstSignature,
         secondSignature,
         stable: firstSignature === secondSignature,
+        blobFirst,
+        blobSecond,
+        blobStable: blobFirst === blobSecond,
+        pixelsUnchanged: pixelsBefore.join(',') === pixelsAfter.join(','),
       };
     } catch (error) {
       return { supported: false, errorName: errorName(error) };
@@ -211,9 +242,20 @@ PROOF_COLLECTOR_SCRIPT = r"""
       await context.startRendering();
       const sample = new Float32Array(Math.min(8, analyser.frequencyBinCount || 8));
       analyser.getFloatFrequencyData(sample);
+      const floatTimeDomain = new Float32Array(Math.min(8, analyser.fftSize || 8));
+      analyser.getFloatTimeDomainData(floatTimeDomain);
+      const byteTimeDomain = new Uint8Array(Math.min(8, analyser.fftSize || 8));
+      analyser.getByteTimeDomainData(byteTimeDomain);
+      const byteFrequency = new Uint8Array(Math.min(8, analyser.frequencyBinCount || 8));
+      analyser.getByteFrequencyData(byteFrequency);
+      const finiteArray = (values) => Array.from(values).map((value) => (
+        Number.isFinite(value) ? Number(value.toFixed(6)) : null));
       return {
         supported: true,
-        sample: Array.from(sample).map((value) => (Number.isFinite(value) ? Number(value.toFixed(6)) : null)),
+        sample: finiteArray(sample),
+        floatTimeDomain: finiteArray(floatTimeDomain),
+        byteTimeDomain: Array.from(byteTimeDomain),
+        byteFrequency: Array.from(byteFrequency),
         analyserFftSize: numberOrNull(analyser.fftSize),
         contextSampleRate: numberOrNull(context.sampleRate),
       };
@@ -233,12 +275,69 @@ PROOF_COLLECTOR_SCRIPT = r"""
         supported: true,
         icePolicy: config.iceTransportPolicy || 'all',
         relayOnly: config.iceTransportPolicy === 'relay',
+        protoCreateOffer: typeof Constructor.prototype.createOffer === 'function',
+        staticGenerateCertificate: typeof Constructor.generateCertificate === 'function',
         errorName: null,
       };
     } catch (error) {
-      return { supported: true, icePolicy: null, relayOnly: false, errorName: errorName(error) };
+      return {
+        supported: true,
+        icePolicy: null,
+        relayOnly: false,
+        protoCreateOffer: typeof Constructor.prototype.createOffer === 'function',
+        staticGenerateCertificate: typeof Constructor.generateCertificate === 'function',
+        errorName: errorName(error),
+      };
     }
   };
+
+  const collectPermissions = async () => {
+    if (!navigator.permissions || typeof navigator.permissions.query !== 'function') return { supported: false };
+    try {
+      const status = await navigator.permissions.query({ name: 'geolocation' });
+      return {
+        supported: true,
+        state: stringOrEmpty(status.state),
+        eventTarget: typeof status.addEventListener === 'function',
+        dispatchEvent: typeof status.dispatchEvent === 'function',
+      };
+    } catch (error) {
+      return { supported: false, errorName: errorName(error) };
+    }
+  };
+
+  const collectMediaDevices = async () => {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') return { supported: false };
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const list = Array.isArray(devices) ? devices : [];
+      return {
+        supported: true,
+        count: list.length,
+        kinds: list.slice(0, 8).map((device) => stringOrEmpty(device.kind)),
+        ids: list.slice(0, 8).map((device) => stringOrEmpty(device.deviceId).slice(0, 16)),
+      };
+    } catch (error) {
+      return { supported: false, errorName: errorName(error) };
+    }
+  };
+
+  const collectGeolocation = () => ({
+    supported: Boolean(navigator.geolocation),
+    getCurrentPosition: Boolean(navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === 'function'),
+    watchPosition: Boolean(navigator.geolocation && typeof navigator.geolocation.watchPosition === 'function'),
+  });
+
+  const collectRuntime = () => ({
+    configGlobalExposed: Object.prototype.hasOwnProperty.call(globalThis, '__THEPRIVATOR_IDENTITY_CONFIG__'),
+    timezoneOffset: numberOrNull(new Date(0).getTimezoneOffset()),
+    resolvedTimeZone: stringOrEmpty(Intl.DateTimeFormat().resolvedOptions().timeZone),
+    numberFormatLocale: stringOrEmpty(Intl.NumberFormat().resolvedOptions().locale),
+    ports: {
+      localPageExempt: ['localhost', '127.0.0.1', '[::1]', '::1'].includes(location.hostname),
+      probe: 'skipped',
+    },
+  });
 
   const resolved = Intl.DateTimeFormat().resolvedOptions();
   return {
@@ -267,10 +366,14 @@ PROOF_COLLECTOR_SCRIPT = r"""
         colorDepth: numberOrNull(globalThis.screen && globalThis.screen.colorDepth),
       },
     },
-    canvas: collectCanvas(),
+    canvas: await collectCanvas(),
     webgl: collectWebgl(),
     audio: await collectAudio(),
     webrtc: collectWebrtc(),
+    permissions: await collectPermissions(),
+    mediaDevices: await collectMediaDevices(),
+    geolocation: collectGeolocation(),
+    runtime: collectRuntime(),
   };
 })()
 """.strip()
@@ -567,13 +670,16 @@ def validate_identity_observation(payload: Any) -> JsonObject:
     """Validate and bound a proof observation before verifier output uses it."""
     if not isinstance(payload, Mapping):
         raise _proof_error()
-    required_keys = {"schemaVersion", "browser", "navigator", "locale", "viewport", "canvas", "webgl", "audio", "webrtc"}
+    required_keys = {
+        "schemaVersion", "browser", "navigator", "locale", "viewport", "canvas", "webgl", "audio",
+        "webrtc", "permissions", "mediaDevices", "geolocation", "runtime",
+    }
     if set(payload.keys()) != required_keys:
         raise _proof_error()
     if payload.get("schemaVersion") != PROOF_SCHEMA_VERSION:
         raise _proof_error()
 
-    for key in ("browser", "navigator", "locale", "viewport", "canvas", "webgl", "audio", "webrtc"):
+    for key in required_keys - {"schemaVersion"}:
         if not isinstance(payload.get(key), Mapping):
             raise _proof_error()
 
@@ -585,6 +691,10 @@ def validate_identity_observation(payload: Any) -> JsonObject:
     _validate_webgl(payload["webgl"])
     _validate_audio(payload["audio"])
     _validate_webrtc(payload["webrtc"])
+    _validate_permissions(payload["permissions"])
+    _validate_media_devices(payload["mediaDevices"])
+    _validate_geolocation(payload["geolocation"])
+    _validate_runtime(payload["runtime"])
 
     return _validate_bounded_json_object(payload, max_bytes=MAX_PROOF_JSON_BYTES)
 
@@ -707,7 +817,7 @@ def _validate_browser(browser: Mapping[str, Any]) -> None:
     for key, value in high_entropy.items():
         if key in {"brands", "fullVersionList"}:
             _validate_brand_list(value)
-        elif key == "mobile":
+        elif key in {"mobile", "wow64"}:
             if not isinstance(value, bool):
                 raise _proof_error()
         else:
@@ -754,14 +864,17 @@ def _validate_canvas(canvas: Mapping[str, Any]) -> None:
         _require_allowed_keys(canvas, {"supported", "errorName"})
         _validate_optional_error_name(canvas)
         return
-    _require_allowed_keys(canvas, {"supported", "signature", "firstSignature", "secondSignature", "stable"})
+    _require_allowed_keys(canvas, {
+        "supported", "signature", "firstSignature", "secondSignature", "stable",
+        "blobFirst", "blobSecond", "blobStable", "pixelsUnchanged",
+    })
     _require_string(canvas.get("signature"), allow_empty=False)
-    if canvas.get("firstSignature") is not None:
-        _require_string(canvas.get("firstSignature"), allow_empty=False)
-    if canvas.get("secondSignature") is not None:
-        _require_string(canvas.get("secondSignature"), allow_empty=False)
-    if canvas.get("stable") is not None and not isinstance(canvas.get("stable"), bool):
-        raise _proof_error()
+    for key in ("firstSignature", "secondSignature", "blobFirst", "blobSecond"):
+        if canvas.get(key) is not None:
+            _require_string(canvas.get(key), allow_empty=False)
+    for key in ("stable", "blobStable", "pixelsUnchanged"):
+        if canvas.get(key) is not None and not isinstance(canvas.get(key), bool):
+            raise _proof_error()
 
 
 def _validate_webgl(webgl: Mapping[str, Any]) -> None:
@@ -791,12 +904,18 @@ def _validate_audio(audio: Mapping[str, Any]) -> None:
         _require_allowed_keys(audio, {"supported", "errorName"})
         _validate_optional_error_name(audio)
         return
-    _require_allowed_keys(audio, {"supported", "sample", "analyserFftSize", "contextSampleRate"})
-    sample = audio.get("sample")
-    if not isinstance(sample, list):
-        raise _proof_error()
-    for value in sample:
-        _require_optional_number(value)
+    _require_allowed_keys(audio, {
+        "supported", "sample", "floatTimeDomain", "byteTimeDomain", "byteFrequency",
+        "analyserFftSize", "contextSampleRate",
+    })
+    for key in ("sample", "floatTimeDomain", "byteTimeDomain", "byteFrequency"):
+        values = audio.get(key)
+        if values is None:
+            continue
+        if not isinstance(values, list) or len(values) > MAX_PROOF_LIST_LENGTH:
+            raise _proof_error()
+        for value in values:
+            _require_optional_number(value)
     _require_optional_number(audio.get("analyserFftSize"))
     _require_optional_number(audio.get("contextSampleRate"))
 
@@ -809,14 +928,74 @@ def _validate_webrtc(webrtc: Mapping[str, Any]) -> None:
         _require_allowed_keys(webrtc, {"supported", "errorName"})
         _validate_optional_error_name(webrtc)
         return
-    _require_allowed_keys(webrtc, {"supported", "icePolicy", "relayOnly", "errorName"})
+    _require_allowed_keys(webrtc, {
+        "supported", "icePolicy", "relayOnly", "protoCreateOffer", "staticGenerateCertificate", "errorName",
+    })
     ice_policy = webrtc.get("icePolicy")
     if ice_policy is not None:
         _require_string(ice_policy, allow_empty=True)
-    relay_only = webrtc.get("relayOnly")
-    if relay_only is not None and not isinstance(relay_only, bool):
-        raise _proof_error()
+    for key in ("relayOnly", "protoCreateOffer", "staticGenerateCertificate"):
+        if webrtc.get(key) is not None and not isinstance(webrtc.get(key), bool):
+            raise _proof_error()
     _validate_optional_error_name(webrtc)
+
+
+def _validate_permissions(permissions: Mapping[str, Any]) -> None:
+    supported = permissions.get("supported")
+    if not isinstance(supported, bool):
+        raise _proof_error()
+    if not supported:
+        _require_allowed_keys(permissions, {"supported", "errorName"})
+        _validate_optional_error_name(permissions)
+        return
+    _require_allowed_keys(permissions, {"supported", "state", "eventTarget", "dispatchEvent"})
+    _require_string(permissions.get("state"), allow_empty=True)
+    for key in ("eventTarget", "dispatchEvent"):
+        if permissions.get(key) is not None and not isinstance(permissions.get(key), bool):
+            raise _proof_error()
+
+
+def _validate_media_devices(media_devices: Mapping[str, Any]) -> None:
+    supported = media_devices.get("supported")
+    if not isinstance(supported, bool):
+        raise _proof_error()
+    if not supported:
+        _require_allowed_keys(media_devices, {"supported", "errorName"})
+        _validate_optional_error_name(media_devices)
+        return
+    _require_allowed_keys(media_devices, {"supported", "count", "kinds", "ids"})
+    _require_optional_number(media_devices.get("count"))
+    for key in ("kinds", "ids"):
+        values = media_devices.get(key)
+        if not isinstance(values, list) or len(values) > MAX_PROOF_LIST_LENGTH:
+            raise _proof_error()
+        for value in values:
+            _require_string(value, allow_empty=True)
+
+
+def _validate_geolocation(geolocation: Mapping[str, Any]) -> None:
+    _require_allowed_keys(geolocation, {"supported", "getCurrentPosition", "watchPosition"})
+    for key in ("supported", "getCurrentPosition", "watchPosition"):
+        if geolocation.get(key) is not None and not isinstance(geolocation.get(key), bool):
+            raise _proof_error()
+
+
+def _validate_runtime(runtime: Mapping[str, Any]) -> None:
+    _require_allowed_keys(runtime, {
+        "configGlobalExposed", "timezoneOffset", "resolvedTimeZone", "numberFormatLocale", "ports",
+    })
+    if runtime.get("configGlobalExposed") is not None and not isinstance(runtime.get("configGlobalExposed"), bool):
+        raise _proof_error()
+    _require_optional_number(runtime.get("timezoneOffset"))
+    _require_string(runtime.get("resolvedTimeZone"), allow_empty=True)
+    _require_string(runtime.get("numberFormatLocale"), allow_empty=True)
+    ports = runtime.get("ports")
+    if not isinstance(ports, Mapping):
+        raise _proof_error()
+    _require_allowed_keys(ports, {"localPageExempt", "probe"})
+    if ports.get("localPageExempt") is not None and not isinstance(ports.get("localPageExempt"), bool):
+        raise _proof_error()
+    _require_string(ports.get("probe"), allow_empty=True)
 
 
 def _require_string(value: Any, *, allow_empty: bool) -> str:
