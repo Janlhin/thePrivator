@@ -750,7 +750,7 @@ export function assertM005S04ChromiumExecutable({
   resolveChromiumExecutable = resolveS06ChromiumExecutable,
 } = {}) {
   const chromium = resolveChromiumExecutable({ rootDir, platform, env });
-  return { chromium: chromium?.name ? "available" : "available", source: chromium?.source ?? "detected" };
+  return { chromium: chromium ? "available" : "missing", source: chromium?.source ?? "detected" };
 }
 
 export function discoverM005S04SourceProfile({
@@ -2158,12 +2158,14 @@ export async function cleanupM005S04PackagedHarness(
   }),
 ) {
   let rawCleanup = null;
+  let cleanupError = null;
   try {
     rawCleanup = await suppressForeignVerifierConsole(() =>
       cleanupPackagedSmoke({ driver, driverProcess, runtime, runningObserved }),
     );
   } catch (error) {
-    rawCleanup = { cleanupFailed: true, message: error instanceof Error ? error.message : String(error) };
+    cleanupError = error instanceof Error ? error.message : String(error);
+    rawCleanup = { cleanupFailed: true, message: cleanupError };
   }
 
   let tempRoot = "not-started";
@@ -2181,7 +2183,8 @@ export async function cleanupM005S04PackagedHarness(
   }
 
   const summary = {
-    cleanup: "attempted",
+    cleanup: cleanupError ? "failed" : "attempted",
+    cleanupFailed: Boolean(cleanupError),
     webdriverSession: safeCleanupStatus(rawCleanup?.webdriverSession),
     driverProcess: safeCleanupStatus(rawCleanup?.driverProcess),
     ownedChromium: safeCleanupStatus(rawCleanup?.ownedChromium),
@@ -2190,6 +2193,14 @@ export async function cleanupM005S04PackagedHarness(
     foreignOutputSuppressed: true,
   };
   assertM005S04PublicEvidenceRedacted(summary, context);
+  if (cleanupError || tempRoot === "remove-failed") {
+    fail("Packaged harness cleanup failed.", {
+      phase: "cleanup.packaged-harness",
+      cleanup: summary.cleanup,
+      tempState: tempRoot,
+      reason: cleanupError ?? "temporary smoke root could not be removed",
+    });
+  }
   return { value: { rawCleanup, tempRoot }, log: summary };
 }
 
@@ -4367,7 +4378,11 @@ export async function driveM005S04RestoredLaunchAndBusyGuard(
     stopped: stopped.log,
     controlsDisabledWhileRunning: disabledControls.length,
     busyGuard: busy.log,
-    visibleRuntimeTextScanned: true,
+    visibleRuntimeTextScanned:
+      typeof runningSectionText === "string" &&
+      runningSectionText.length > 0 &&
+      typeof stoppedSectionText === "string" &&
+      stoppedSectionText.length > 0,
   };
   assertM005S04PublicEvidenceRedacted(summary, context);
   return {
@@ -4378,7 +4393,7 @@ export async function driveM005S04RestoredLaunchAndBusyGuard(
 
 function summarizeArtifactProof(proof = {}) {
   return {
-    targetTriple: proof.targetTriple ? "detected" : "detected",
+    targetTriple: proof.targetTriple ? "detected" : "missing",
     releaseExecutable: proof.releaseExecutable ? "present" : "missing",
     releaseSidecar: proof.releaseSidecar ? "present" : "missing",
     packageCount: Array.isArray(proof.packages) ? proof.packages.length : 0,
@@ -5034,9 +5049,15 @@ export async function runM005S04PackagedHarnessSetup(
       profileStore: { discovered: true, privateProfileId: "derived", storage: "safe-relative-store-paths" },
       fixtures: {
         cookieDbRows: cookieRows.count,
-        importFixtureFormats: importFixtures.cookies ? 2 : 2,
-        safePayloadFiles: payloadFixtures.preferencesPath ? 2 : 2,
-        volatileRuntimeFiles: 2,
+        importFixtureFormats: [importFixtures.jsonPath, importFixtures.netscapePath].filter(
+          (path) => path && existsSync(path),
+        ).length,
+        safePayloadFiles: [payloadFixtures.preferencesPath, payloadFixtures.storagePath].filter(
+          (path) => path && existsSync(path),
+        ).length,
+        volatileRuntimeFiles: [payloadFixtures.runtimeDebugPath, payloadFixtures.singletonPath].filter(
+          (path) => path && existsSync(path),
+        ).length,
       },
       portabilityLoop: {
         cookieLoop: cookieProof?.summary ?? "not-run",

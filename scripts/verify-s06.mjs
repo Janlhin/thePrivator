@@ -442,10 +442,7 @@ function repoRelative(rootDir, path) {
   return slashPath(relative(rootDir, path)) || ".";
 }
 
-function executableForCommand(command, platform = process.platform) {
-  if (platform === "win32" && ["npm", "cargo", "rustc"].includes(command)) {
-    return `${command}.cmd`;
-  }
+function executableForCommand(command) {
   return command;
 }
 
@@ -1116,11 +1113,11 @@ export function assertFreshBuildArtifacts(options = {}) {
   const appImages = packages.filter((path) => [".AppImage", ".appimage"].includes(extname(path)));
   if (platform === "linux") {
     assert(
-      appImages.length === 0,
-      "Linux package output unexpectedly included AppImage without S06 proof.",
+      appImages.length > 0,
+      "Linux package output is missing a fresh .AppImage artifact.",
       {
-        code: "S06_APPIMAGE_UNPROVEN",
-        artifacts: appImages.map((path) => repoRelative(rootDir, path)),
+        code: "S06_APPIMAGE_MISSING",
+        bundleRoot: "src-tauri/target/release/bundle",
       },
       { rootDir },
     );
@@ -1144,7 +1141,7 @@ export function assertFreshBuildArtifacts(options = {}) {
     );
   }
 
-  const packagePaths = [...debs, ...rpms];
+  const packagePaths = [...debs, ...rpms, ...appImages];
   for (const artifact of packagePaths) {
     const stats = statSync(artifact);
     assert(
@@ -1197,11 +1194,11 @@ export function assertBuildArtifactsPresent(options = {}) {
   const appImages = packages.filter((path) => [".AppImage", ".appimage"].includes(extname(path)));
   if (platform === "linux") {
     assert(
-      appImages.length === 0,
-      "Linux package output unexpectedly included AppImage without S06 proof.",
+      appImages.length > 0,
+      "Linux package output is missing a fresh .AppImage artifact.",
       {
-        code: "S06_APPIMAGE_UNPROVEN",
-        artifacts: appImages.map((path) => repoRelative(rootDir, path)),
+        code: "S06_APPIMAGE_MISSING",
+        bundleRoot: "src-tauri/target/release/bundle",
       },
       { rootDir },
     );
@@ -1225,7 +1222,7 @@ export function assertBuildArtifactsPresent(options = {}) {
     );
   }
 
-  const packagePaths = [...debs, ...rpms];
+  const packagePaths = [...debs, ...rpms, ...appImages];
   for (const artifact of packagePaths) {
     const stats = statSync(artifact);
     assert(
@@ -1429,6 +1426,44 @@ export function readTargetTriple(rootDir = ROOT_DIR) {
   return targetTriple;
 }
 
+function assertPackageListingContainsSidecar({ stdout, artifact, tool, rootDir }) {
+  const sidecarFile = `${SIDECAR_NAME}${process.platform === "win32" ? ".exe" : ""}`;
+  const lines = String(stdout ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const matches = lines.filter((line) => {
+    const path = line.split(/\s+/).at(-1);
+    return path === sidecarFile || path?.endsWith(`/${sidecarFile}`);
+  });
+  assert(
+    matches.length > 0,
+    `${tool} package listing did not include an exact sidecar binary path.`,
+    {
+      code: "S06_PACKAGE_SIDECAR_MISSING",
+      artifact,
+      tool,
+    },
+    { rootDir },
+  );
+  if (process.platform !== "win32") {
+    const executable = matches.some((line) => {
+      const mode = line.split(/\s+/)[0];
+      return /^-[rwx-]{9}$/.test(mode) && mode.slice(1, 4).includes("x");
+    });
+    assert(
+      executable,
+      `${tool} package listing did not mark the sidecar binary executable.`,
+      {
+        code: "S06_PACKAGE_SIDECAR_NOT_EXECUTABLE",
+        artifact,
+        tool,
+      },
+      { rootDir },
+    );
+  }
+}
+
 function inspectPackageContents(packages, rootDir) {
   const inspections = [];
   for (const artifact of packages) {
@@ -1436,10 +1471,12 @@ function inspectPackageContents(packages, rootDir) {
     const extension = extname(absolute);
     if (extension === ".deb") {
       const tool = findExecutableCandidate("dpkg-deb", { env: process.env, pathEnv: process.env.PATH });
-      if (!tool) {
-        inspections.push({ artifact, tool: "dpkg-deb", status: "skipped", reason: "tool-missing" });
-        continue;
-      }
+      assert(
+        tool,
+        "dpkg-deb is required to inspect .deb package contents.",
+        { code: "S06_PACKAGE_INSPECTOR_MISSING", artifact, tool: "dpkg-deb" },
+        { rootDir },
+      );
       const result = spawnSync(tool.path, ["-c", absolute], {
         cwd: rootDir,
         encoding: "utf8",
@@ -1447,53 +1484,47 @@ function inspectPackageContents(packages, rootDir) {
         timeout: COMMAND_TIMEOUT_MS,
         maxBuffer: 8 * 1024 * 1024,
       });
-      if (result.status !== 0 || result.error) {
-        inspections.push({ artifact, tool: "dpkg-deb", status: "skipped", reason: "inspection-failed" });
-        continue;
-      }
       assert(
-        result.stdout.includes(SIDECAR_NAME),
-        ".deb package listing did not include the sidecar name.",
-        {
-          code: "S06_PACKAGE_SIDECAR_MISSING",
-          artifact,
-          tool: "dpkg-deb",
-        },
+        result.status === 0 && !result.error,
+        "Failed to inspect .deb package contents.",
+        { code: "S06_PACKAGE_INSPECTION_FAILED", artifact, tool: "dpkg-deb" },
         { rootDir },
       );
+      assertPackageListingContainsSidecar({ stdout: result.stdout, artifact, tool: "dpkg-deb", rootDir });
       inspections.push({ artifact, tool: "dpkg-deb", status: "pass" });
       continue;
     }
     if (extension === ".rpm") {
       const tool = findExecutableCandidate("rpm", { env: process.env, pathEnv: process.env.PATH });
-      if (!tool) {
-        inspections.push({ artifact, tool: "rpm", status: "skipped", reason: "tool-missing" });
-        continue;
-      }
-      const result = spawnSync(tool.path, ["-qpl", absolute], {
+      assert(
+        tool,
+        "rpm is required to inspect .rpm package contents.",
+        { code: "S06_PACKAGE_INSPECTOR_MISSING", artifact, tool: "rpm" },
+        { rootDir },
+      );
+      const result = spawnSync(tool.path, ["-qplv", absolute], {
         cwd: rootDir,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         timeout: COMMAND_TIMEOUT_MS,
         maxBuffer: 8 * 1024 * 1024,
       });
-      if (result.status !== 0 || result.error) {
-        inspections.push({ artifact, tool: "rpm", status: "skipped", reason: "inspection-failed" });
-        continue;
-      }
       assert(
-        result.stdout.includes(SIDECAR_NAME),
-        ".rpm package listing did not include the sidecar name.",
-        {
-          code: "S06_PACKAGE_SIDECAR_MISSING",
-          artifact,
-          tool: "rpm",
-        },
+        result.status === 0 && !result.error,
+        "Failed to inspect .rpm package contents.",
+        { code: "S06_PACKAGE_INSPECTION_FAILED", artifact, tool: "rpm" },
         { rootDir },
       );
+      assertPackageListingContainsSidecar({ stdout: result.stdout, artifact, tool: "rpm", rootDir });
       inspections.push({ artifact, tool: "rpm", status: "pass" });
     }
   }
+  assert(
+    inspections.length > 0,
+    "No supported Linux package artifacts were available for sidecar shape inspection.",
+    { code: "S06_PACKAGE_INSPECTION_EMPTY", artifacts: packages },
+    { rootDir },
+  );
   return { inspections };
 }
 
@@ -2758,7 +2789,7 @@ export function describeSavedProxyProofUiState(state = {}) {
       /^running\b/i.test(phase ?? "") || normalizedIncludes(normalizedVisible, "Running saved proxy proof"),
     staleSocksFailureObserved:
       normalizedIncludes(normalizedVisible, "PROXY_SOCKS_AUTH_UNSUPPORTED") ||
-      normalizedIncludes(normalizedVisible, "SOCKS proxy credentials cannot be used"),
+      normalizedIncludes(normalizedVisible, "SOCKS4 proxy credentials cannot be used for Chromium proxy launch."),
     staleRequest: Boolean(previousRequest && request && request === previousRequest),
   };
 }
@@ -2860,7 +2891,7 @@ export async function configureUnsupportedSocksProxyAndAssertProofFailure(driver
     step,
   });
   await clickProxyPanelLabel(driver, runtime, "Fixed server", { step });
-  await selectProxyProtocol(driver, runtime, "socks5", { step });
+  await selectProxyProtocol(driver, runtime, "socks4", { step });
   await setProxyPanelInput(driver, runtime, "Host", fixture.ready.proxy.host, { step });
   await setProxyPanelInput(driver, runtime, "Port", fixture.ready.proxy.port, { step });
   await clickProxyPanelLabel(driver, runtime, "Replace credentials", { step });
@@ -2896,7 +2927,9 @@ export async function configureUnsupportedSocksProxyAndAssertProofFailure(driver
     );
   }
   await waitForVisibleText(driver, "PROXY_SOCKS_AUTH_UNSUPPORTED", runtime, { step });
-  await waitForVisibleText(driver, "SOCKS proxy credentials cannot be used", runtime, { step });
+  await waitForVisibleText(driver, "SOCKS4 proxy credentials cannot be used for Chromium proxy launch.", runtime, {
+    step,
+  });
   const detailRef = await latestVisibleDetailRef(driver, runtime, step);
   const diagnosticsLookup = await lookupVisibleDiagnosticRef(driver, runtime, detailRef, { step });
   await waitForVisibleText(driver, "profiles.proxy.check", runtime, { step });
@@ -3025,7 +3058,7 @@ async function waitForSavedProxyProofResetAfterHttpSave(driver, runtime, options
       staleResultVisible: Boolean(resultText),
       staleSocksFailureObserved:
         normalizedIncludes(normalizedCard, "PROXY_SOCKS_AUTH_UNSUPPORTED") ||
-        normalizedIncludes(normalizedCard, "SOCKS proxy credentials cannot be used"),
+        normalizedIncludes(normalizedCard, "SOCKS4 proxy credentials cannot be used for Chromium proxy launch."),
     };
     if (/^idle\b/i.test(phase ?? "") && !lastState.staleResultVisible && !lastState.staleSocksFailureObserved) {
       return {

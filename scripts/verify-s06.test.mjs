@@ -1178,7 +1178,8 @@ describe("verify-s06 guard helpers", () => {
 
   it("rejects stale SOCKS proof state before accepting a fresh HTTP saved-proxy result", () => {
     const staleSocksState = describeSavedProxyProofUiState({
-      visibleText: "Saved proxy proof bridge error PROXY_SOCKS_AUTH_UNSUPPORTED SOCKS proxy credentials cannot be used",
+      visibleText:
+        "Saved proxy proof bridge error PROXY_SOCKS_AUTH_UNSUPPORTED SOCKS4 proxy credentials cannot be used for Chromium proxy launch.",
       phase: "recoverable-error · Saved proxy proof bridge error",
       request: "bridge-socks-negative",
       previousRequest: "bridge-socks-negative",
@@ -1193,7 +1194,7 @@ describe("verify-s06 guard helpers", () => {
       assertCurrentHttpSavedProxyProofUiState(
         {
           visibleText:
-            "Saved proxy proof bridge error PROXY_SOCKS_AUTH_UNSUPPORTED SOCKS proxy credentials cannot be used",
+            "Saved proxy proof bridge error PROXY_SOCKS_AUTH_UNSUPPORTED SOCKS4 proxy credentials cannot be used for Chromium proxy launch.",
           phase: "recoverable-error · Saved proxy proof bridge error",
           request: "bridge-socks-negative",
         },

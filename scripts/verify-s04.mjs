@@ -1381,16 +1381,81 @@ function assertAuditedPublicExitLookupShape() {
   return "fixed-ip-metadata-endpoint";
 }
 
-function assertProofShapeGuardStatic() {
-  const text = readFileSync(join(ROOT_DIR, "theprivator_sidecar", "proxy_check.py"), "utf8");
-  assert(text.includes("_validated_proof_summary"), "Proxy check proof-shape validator is missing.");
+function pythonExecutable() {
+  const venv = join(ROOT_DIR, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+  return process.env.PYTHON ?? (existsSync(venv) ? venv : process.platform === "win32" ? "python" : "python3");
+}
+
+function assertProofShapeGuardRuntime() {
+  // Execute the real validator instead of grepping its source. `requests` is
+  // stubbed so this behavioral probe does not require network dependencies.
+  const script = String.raw`
+import json, sys, types
+sys.modules.setdefault("requests", types.ModuleType("requests"))
+from theprivator_sidecar import proxy_check
+valid = {
+    "schemaVersion": proxy_check.PROXY_PROOF_SCHEMA_VERSION,
+    "status": "ok",
+    "caseLabel": "guard-probe",
+    "fixtureKind": "http",
+    "durationMs": 12.5,
+    "directFallbackDetected": False,
+    "target": {"host": "target.invalid", "port": 80},
+    "navigation": {"status": "navigated", "marker": "present"},
+    "observations": {"proxyCount": 1, "targetCount": 1},
+}
+cases = {}
+try:
+    cases["valid"] = proxy_check._validated_proof_summary(valid, expected_protocol="http") == valid
+except Exception as exc:
+    cases["valid"] = getattr(exc, "code", type(exc).__name__)
+for name, mutation in [
+    ("extra-key", ("add", "unexpected", 1)),
+    ("missing-required", ("remove", "status", None)),
+    ("direct-fallback", ("add", "directFallbackDetected", True)),
+    ("wrong-protocol", ("add", "fixtureKind", "socks5")),
+]:
+    candidate = dict(valid)
+    kind, key, value = mutation
+    if kind == "remove":
+        candidate.pop(key, None)
+    else:
+        candidate[key] = value
+    try:
+        proxy_check._validated_proof_summary(candidate, expected_protocol="http")
+        cases[name] = "accepted"
+    except Exception as exc:
+        cases[name] = getattr(exc, "code", type(exc).__name__)
+print(json.dumps({
+    "cases": cases,
+    "lookupUrl": proxy_check._PUBLIC_EXIT_LOOKUP_URL,
+    "lookupHost": proxy_check._PUBLIC_EXIT_LOOKUP_HOST,
+}))
+`;
+  const result = execFileSync(pythonExecutable(), ["-u", "-c", script], {
+    cwd: ROOT_DIR,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 30_000,
+  });
+  const probe = JSON.parse(result.trim().split(/\r?\n/).at(-1));
+  assert(probe.cases?.valid === true, "Proxy check proof-shape validator rejected a valid proof.", probe.cases);
+  for (const name of ["extra-key", "missing-required", "direct-fallback", "wrong-protocol"]) {
+    assert(
+      probe.cases?.[name] === "PROXY_PROOF_FAILED",
+      `Proxy check proof-shape validator did not reject ${name} with PROXY_PROOF_FAILED.`,
+      { case: name, result: probe.cases?.[name] },
+    );
+  }
   assert(
-    text.includes("frozenset(proof.keys()) - _ALLOWED_PROOF_KEYS"),
-    "Proxy check no-extra-proof-keys guard is missing.",
+    probe.lookupHost === "ip-api.com" &&
+      typeof probe.lookupUrl === "string" &&
+      probe.lookupUrl.startsWith(`http://${probe.lookupHost}/`) &&
+      !/(browserleaks|pixelscan|browserscan|amiunique|coveryourtracks)/i.test(probe.lookupUrl),
+    "Proxy check public exit lookup URL is not the fixed ip-metadata endpoint.",
+    { lookupUrl: probe.lookupUrl, lookupHost: probe.lookupHost },
   );
-  assert(text.includes("required <= frozenset(proof.keys())"), "Proxy check required-proof-keys guard is missing.");
-  assert(text.includes("PROXY_PROOF_FAILED"), "Proxy check malformed proof failure must use a typed PROXY_* error.");
-  return { validator: "_validated_proof_summary", errorCode: "PROXY_PROOF_FAILED" };
+  return { validator: "_validated_proof_summary", errorCode: "PROXY_PROOF_FAILED", probe: "runtime" };
 }
 
 function assertMalformedProtocolGuard() {
@@ -1436,7 +1501,7 @@ async function main() {
   try {
     await runStep("built-sidecar-health", () => runHealthCheck(session));
     await runStep("protocol-malformed-response-guard", () => assertMalformedProtocolGuard());
-    await runStep("proof-shape-guard-static", () => assertProofShapeGuardStatic());
+    await runStep("proof-shape-guard-static", () => assertProofShapeGuardRuntime());
 
     const cases = [
       {

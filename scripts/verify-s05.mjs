@@ -311,7 +311,7 @@ function assert(condition, message, details) {
 }
 
 function executable(command) {
-  return process.platform === "win32" && ["npm", "cargo", "rustc"].includes(command) ? `${command}.cmd` : command;
+  return command;
 }
 
 function rememberSensitive(value) {
@@ -1523,7 +1523,7 @@ function assertSuccessfulProxyProof(caseConfig, navigation, observations) {
     navigation: "marker-present",
     proxyObservations: observations.proxy.length,
     targetObservations: observations.target.length,
-    directFallbackDetected: false,
+    directFallbackDetected: navigation.navigation?.marker !== "present" || observations.target.length === 0,
   };
 }
 
@@ -1734,7 +1734,12 @@ async function runFixtureBackedCase(binaryPath, preset, caseConfig) {
     if (caseConfig.expectation === "success") {
       proof = assertSuccessfulProxyProof(caseConfig, navigation, observations);
       emit({ phase: "route-observed", ...proof, status: "pass" });
-      emit({ phase: "no-direct-fallback", caseLabel: caseConfig.label, status: "pass", directFallbackDetected: false });
+      emit({
+        phase: "no-direct-fallback",
+        caseLabel: caseConfig.label,
+        status: "pass",
+        directFallbackDetected: proof.directFallbackDetected,
+      });
     } else if (caseConfig.expectation === "auth-failure") {
       proof = assertAuthFailureProof(caseConfig, navigation, observations);
       emit({ phase: "auth-failure-observed", ...proof, status: "pass" });
@@ -1849,7 +1854,7 @@ async function runSocksCredentialUnsupportedCase(binaryPath, preset) {
   const caseLabel = "socks-auth-identity-pre-spawn-unsupported";
   const transcriptsBefore = ALL_TRANSCRIPTS.length;
   try {
-    emit({ phase: "case-start", caseLabel, fixtureKind: "socks5", expectation: "typed-pre-spawn-error" });
+    emit({ phase: "case-start", caseLabel, fixtureKind: "socks4", expectation: "typed-pre-spawn-error" });
     const profileName = "S05 SOCKS auth identity unsupported";
     const create = sidecarSuccess(binaryPath, makeRequestId("socks-auth-identity-create"), "profiles.create", {
       storeRoot,
@@ -1866,7 +1871,7 @@ async function runSocksCredentialUnsupportedCase(binaryPath, preset) {
     const proxy = {
       proxyVersion: 1,
       mode: "fixedServer",
-      protocol: "socks5",
+      protocol: "socks4",
       host: "proxy.socks-auth.invalid",
       port: 9050,
       credentials: {
@@ -1893,7 +1898,7 @@ async function runSocksCredentialUnsupportedCase(binaryPath, preset) {
     );
     assert(
       launch.error.code === "PROXY_SOCKS_AUTH_UNSUPPORTED",
-      "SOCKS credentials did not fail with the typed proxy error before executable discovery.",
+      "SOCKS4 credentials did not fail with the typed proxy error before executable discovery.",
       { errorCode: launch.error.code, detailRef: launch.error.detailRef },
     );
     const lookup = assertDiagnosticLookup(storeRoot, launch.error.detailRef, {
@@ -1925,7 +1930,7 @@ async function runSocksCredentialUnsupportedCase(binaryPath, preset) {
     emit({
       phase: "case-result",
       caseLabel,
-      fixtureKind: "socks5",
+      fixtureKind: "socks4",
       status: "pass",
       proof: { errorCode: launch.error.code, detailRef: launch.error.detailRef },
     });

@@ -1647,10 +1647,16 @@ export function runFullVerification({ rootDir = ROOT_DIR } = {}) {
   const context = createM005RedactionContext({ rootDir });
   const commands = {};
 
-  runM005CommandStep("node.focused-vitest", "npm", ["test", "--", "--run", ...M005_FOCUSED_VITEST_FILES], 120_000, {
-    rootDir,
-    context,
-  });
+  runM005CommandStep(
+    "node.focused-vitest",
+    process.execPath,
+    ["node_modules/vitest/vitest.mjs", "run", ...M005_FOCUSED_VITEST_FILES],
+    120_000,
+    {
+      rootDir,
+      context,
+    },
+  );
   commands.focusedVitest = "pass";
 
   runM005CommandStep("frontend.typecheck-build", "npm", ["run", "build"], 120_000, { rootDir, context });

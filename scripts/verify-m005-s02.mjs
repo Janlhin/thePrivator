@@ -1704,8 +1704,24 @@ export function runSidecarPackageSmoke({ reset = true, emitFinal = true } = {}) 
           "Imported profile did not stop through the fake Chromium lifecycle.",
           { phase: "restored-stop" },
         );
+        assert(stop.result.runningCount === 0, "Imported profile stop did not clear running count.", {
+          phase: "restored-stop",
+          runningCount: stop.result.runningCount,
+        });
+        const statusId = makeRequestId("chromium-status-imported");
+        const status = remember(
+          sidecarSuccess(statusId, "chromium.status", { storeRoot }, { context, timeoutMs: 20_000 }),
+          { requestId: statusId, method: "chromium.status", status: "ok", errorCode: null, detailRef: null },
+        );
+        assert(
+          status.result.runningCount === 0 &&
+            Array.isArray(status.result.profiles) &&
+            status.result.profiles.length === 0,
+          "Runtime registry retained running profiles after imported profile stop.",
+          { phase: "restored-stop", status: status.result },
+        );
         smoke.restoredLaunchStop = true;
-        return { launched: true, stopped: true, runningCount: stop.result.runningCount };
+        return { launched: true, stopped: true, runningCount: status.result.runningCount };
       },
       context,
     );
@@ -1757,10 +1773,16 @@ export function runFullVerification({ rootDir = ROOT_DIR } = {}) {
   resetState();
   const context = createM005S02PublicScanContext({ rootDir });
   const commands = {};
-  runCommandStep("node.focused-vitest", "npm", ["test", "--", "--run", ...FOCUSED_VITEST_FILES], 180_000, {
-    rootDir,
-    context,
-  });
+  runCommandStep(
+    "node.focused-vitest",
+    process.execPath,
+    ["node_modules/vitest/vitest.mjs", "run", ...FOCUSED_VITEST_FILES],
+    180_000,
+    {
+      rootDir,
+      context,
+    },
+  );
   commands.focusedVitest = "pass";
   runCommandStep("frontend.typecheck-build", "npm", ["run", "build"], 180_000, { rootDir, context });
   commands.frontendBuild = "pass";

@@ -86,8 +86,8 @@ function sanitizeFailureDetails(details) {
   return safe;
 }
 
-export function executable(command, platform = process.platform) {
-  return platform === "win32" && ["npm", "cargo", "rustc"].includes(command) ? `${command}.cmd` : command;
+export function executable(command) {
+  return command;
 }
 
 function runCommandOutput(command, args, { rootDir = ROOT_DIR, timeoutMs = 15_000 } = {}) {
@@ -1080,6 +1080,14 @@ export async function runVerification({
         cleanup.childExit = await stopChild(processState);
       } catch (stopError) {
         cleanup.childExit = { cleanup: "failed", reason: stopError instanceof Error ? stopError.message : "unknown" };
+      }
+    }
+    if (readiness?.host && readiness?.port) {
+      try {
+        const listener = await waitForListenerClosed({ host: readiness.host, port: readiness.port });
+        cleanup.listenerClosed = listener.closed;
+      } catch {
+        cleanup.listenerClosed = false;
       }
     }
     try {

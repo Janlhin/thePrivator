@@ -16,12 +16,12 @@
 | Lint | `npm run lint` | 警告即失败 |
 | 样式检查 | `npm run stylelint` | |
 | 死代码 / 重复 | `npm run deadcode` / `npm run dupes` | `knip` / `jscpd` |
-| E2E | 暂无（T-018） | 当前由 `scripts/verify-s06.mjs` 的 WebDriver 路径覆盖打包 UI，需真实浏览器 |
+| E2E | `npm run test:e2e` | Playwright (`@playwright/test`) 驱动本机 Chrome 对 Vite dev server 做 web-shell 冒烟；打包 UI 另由 `scripts/verify-s06.mjs` 的 WebDriver 路径覆盖，需真实浏览器与 `tauri-driver` |
 | **全量验收** | **`npm run verify`** | 唯一验收入口，提交前必须通过 |
 | sidecar 构建 | `npm run sidecar:build` | PyInstaller |
-| 打包 | `npm run tauri build` | 每平台单独构建，无交叉编译 |
+| 打包 | `npm run tauri build` | 每平台单独构建，无交叉编译；默认 `bundle.targets` 为 `["deb","rpm"]`，其余平台需 `--bundles` |
 
-所有自动化入口走 `pwsh -NoLogo -NoProfile -File`，业务逻辑只存在于 `.ps1`；`package.json` scripts、Git 钩子、CI 步骤都只做转发。
+自动化入口优先走 `pwsh -NoLogo -NoProfile -File`，Git 钩子与 `scripts/verify.ps1` 的门禁逻辑集中在 `.ps1`；`scripts/*.mjs` 依据 DECISIONS.md D-004 豁免保留为校验与构建实现，`package.json` 中的 `node scripts/*.mjs` / `vp` 直接入口以及 CI 直接调用 bash/python/node 均属该豁免范围（2027-02-17 复核）。
 
 ## 2. 要改哪里，先读哪里
 
@@ -104,7 +104,7 @@ SemVer 2.0.0；官方正则校验，禁前导零，按数值比较而非字符�
 
 `README.md` 是一句话定位、业务问题、技术栈与版本、目录结构与职责、安装运行命令、验收标准、已知限制的唯一出处；`DECISIONS.md` 追加写入不覆盖；`TASKS.md` 已决条目不删除，台账条目须含提出时间、问题、解决方法、解决时间；`MANIFEST.md` 表头固定。
 任何增删改先改文档、再改代码。文档格式统一 `.md`，不保留同名 `.adoc`。
-文档三层校验：结构（markdownlint、链接有效、无断链）、与代码一致（生成脚本产出后 `git diff --exit-code`，比对范围只收窄到生成物）、命令可执行（从 Markdown 代码块抽取后实跑）。三层都由 `npm run docs`（`scripts/docs-verify.mjs`）执行，纳入 `npm run verify` 的 `docs` 步骤。链接校验只查仓库内相对路径与锚点，不联网取外链；代码块默认只抽取不执行，只有 info string 带 `runnable` 标记、且命令命中白名单（只读本地探针与测试运行器）的块才会被实跑，安装/构建/发布/联网类命令一律拦截。
+文档三层校验均由 `npm run docs`（`scripts/docs-verify.mjs`）执行并纳入 `npm run verify` 的 `docs` 步骤：格式（markdownlint）、链接（仓库内相对路径与锚点，不联网取外链）、代码块（默认只抽取不执行，只有 info string 带 `runnable` 标记、且命令命中白名单（只读本地探针与测试运行器）的块才会被实跑，安装/构建/发布/联网类命令一律拦截）。`CHANGELOG.md` 排除在文档门禁之外。当前**没有**「生成脚本产出后 `git diff --exit-code`」的文档与代码一致性门禁，文档口径须人工对照代码维护。
 
 ## 11. 豁免
 

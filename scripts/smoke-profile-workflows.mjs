@@ -1,7 +1,7 @@
 // Browser + real source sidecar smoke, isolated from all user profiles.
 // Run: node scripts/smoke-profile-workflows.mjs
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -10,12 +10,40 @@ import { createServer } from "vite";
 import { chromium } from "playwright-core";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const venvPython = path.join(
+  root,
+  ".venv",
+  process.platform === "win32" ? "Scripts" : "bin",
+  process.platform === "win32" ? "python.exe" : "python",
+);
+const PYTHON =
+  process.env.PYTHON ?? (existsSync(venvPython) ? venvPython : process.platform === "win32" ? "python" : "python3");
+const chromiumCandidates = [
+  process.env.THEPRIVATOR_CHROMIUM_PATH,
+  process.env.CHROMIUM_PATH,
+  ...(process.platform === "darwin"
+    ? [
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      ]
+    : process.platform === "win32"
+      ? [
+          path.join(process.env.LOCALAPPDATA ?? "", "Chromium", "Application", "chrome.exe"),
+          path.join(process.env.PROGRAMFILES ?? "", "Chromium", "Application", "chrome.exe"),
+          path.join(process.env.PROGRAMFILES ?? "", "Google", "Chrome", "Application", "chrome.exe"),
+        ]
+      : ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"]),
+].filter((candidate) => typeof candidate === "string" && candidate.length > 0 && existsSync(candidate));
+const executablePath = chromiumCandidates[0];
+if (!executablePath) {
+  throw new Error("Chromium not found; set THEPRIVATOR_CHROMIUM_PATH to a local Chromium/Chrome executable.");
+}
 const storeRoot = mkdtempSync(path.join(tmpdir(), "theprivator-workflow-"));
 const evidence = path.join(tmpdir(), "theprivator-workflow-evidence");
 mkdirSync(evidence, { recursive: true });
 let serial = 0;
 function request(method, params = {}) {
-  const result = spawnSync(path.join(root, ".venv/bin/python"), ["-m", "theprivator_sidecar"], {
+  const result = spawnSync(PYTHON, ["-m", "theprivator_sidecar"], {
     cwd: root,
     encoding: "utf8",
     timeout: 20000,
@@ -46,7 +74,7 @@ let browser;
 try {
   const seed = request("profiles.create", { name: "QA profile" }).result.profile;
   await server.listen();
-  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || "/usr/bin/chromium", headless: true });
+  browser = await chromium.launch({ executablePath, headless: true });
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -191,4 +219,5 @@ try {
   await browser?.close();
   await server.close();
   rmSync(storeRoot, { recursive: true, force: true });
+  rmSync(evidence, { recursive: true, force: true });
 }

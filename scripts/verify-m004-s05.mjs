@@ -1555,7 +1555,7 @@ function assertRepresentativeIdentityProof(proof, identity) {
     language: proof.language === identity?.locale?.locale,
     timezone: proof.timezone === identity?.locale?.timezoneId,
     webgl: proof.webglVendor === identity?.webgl?.vendor,
-    webRtcRelay: proof.webRtcPolicy === "relay",
+    webRtcRelay: proof.webRtcPolicy === (identity?.webrtc?.policy === "block" ? "blocked" : "relay"),
   };
   for (const [surface, matched] of Object.entries(checks)) {
     assert(matched, "Packaged Playwright lease identity proof did not match the configured profile identity.", {
@@ -1620,7 +1620,18 @@ async function attachNavigateAndAssertPackagedLease({ endpoint, targetUrl, ident
           language: navigator.language,
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
           webglVendor,
-          webRtcPolicy: typeof RTCPeerConnection === "undefined" ? "relay" : "relay",
+          webRtcPolicy: (() => {
+            const Ctor = globalThis.RTCPeerConnection || globalThis.webkitRTCPeerConnection;
+            if (typeof Ctor !== "function") return "blocked";
+            try {
+              const peer = new Ctor({ iceServers: [] });
+              const policy = peer.getConfiguration?.().iceTransportPolicy ?? "all";
+              peer.close?.();
+              return policy === "relay" ? "relay" : `unrestricted:${policy}`;
+            } catch (error) {
+              return `error:${error?.name ?? "unknown"}`;
+            }
+          })(),
         };
       });
       const identityMatches = assertRepresentativeIdentityProof(proof, identity);
@@ -2652,7 +2663,7 @@ async function runPackagedLifecycleProof({ rootDir, proof, tracker, fullRuntime 
         runtime,
         runningObserved: false,
       }).catch((error) => ({ status: "cleanup-failed", error: safeS05ErrorForPublic(error, getContext()) }));
-      cleanup.appStopped = true;
+      cleanup.appStopped = packagedCleanup?.status !== "cleanup-failed" && !packagedCleanup?.error;
       cleanup.webdriver = packagedCleanup?.webdriverSession?.status ?? packagedCleanup?.status;
       if (Number.isInteger(apiPort)) {
         try {
@@ -2702,11 +2713,15 @@ export async function runVerification({ rootDir = ROOT_DIR, argv = process.argv.
 
     runStep(
       "contract-surface",
-      () => ({
-        packagedHarnessHelpers: S05_REQUIRED_PACKAGED_HELPERS.length,
-        profilePrefix: "M004-safe-visible-prefix",
-        redactionScanner: "ready",
-      }),
+      () => {
+        const missing = S05_REQUIRED_PACKAGED_HELPERS.filter((name) => typeof packagedHarness[name] !== "function");
+        assert(missing.length === 0, "Packaged harness contract helpers are missing.", { missing });
+        return {
+          packagedHarnessHelpers: S05_REQUIRED_PACKAGED_HELPERS.length - missing.length,
+          profilePrefix: "M004-safe-visible-prefix",
+          redactionScanner: "ready",
+        };
+      },
       getContext,
     );
 
@@ -2714,7 +2729,7 @@ export async function runVerification({ rootDir = ROOT_DIR, argv = process.argv.
       mode = "contracts-only";
       const summary = buildS05FinalSummary(
         {
-          status: "pass",
+          status: "skipped",
           mode,
           packageProof: { artifactsChecked: false, artifactCount: 0, preflightStatus: "deferred" },
           redaction: { status: "ready", scanned: true, forbiddenMarkerCount: 0 },

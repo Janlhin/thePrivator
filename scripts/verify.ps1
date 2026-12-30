@@ -16,7 +16,11 @@ try {
   $node = (Get-Command node -ErrorAction Stop).Source
   $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
   $vp = Join-Path $repoRoot 'node_modules/vite-plus/dist/bin.js'
-  $bin = Join-Path $repoRoot 'node_modules/.bin'
+  $oxlint = Join-Path $repoRoot 'node_modules/oxlint/bin/oxlint'
+  $stylelint = Join-Path $repoRoot 'node_modules/stylelint/bin/stylelint.mjs'
+  $tsc = Join-Path $repoRoot 'node_modules/typescript/bin/tsc'
+  $knip = Join-Path $repoRoot 'node_modules/knip/bin/knip.js'
+  $jscpd = Join-Path $repoRoot 'node_modules/jscpd/run-jscpd.js'
 
   function Invoke-Step {
     param(
@@ -38,12 +42,12 @@ try {
   Invoke-Step 'format' { & $node $vp fmt src tests scripts --check }
   Invoke-Step 'rootwhitelist' { & $pwsh -NoLogo -NoProfile -File 'scripts/check-root-whitelist.ps1' }
   Invoke-Step 'scriptbaseline' { & $pwsh -NoLogo -NoProfile -File 'scripts/check-script-baseline.ps1' }
-  Invoke-Step 'lint' { & (Join-Path $bin 'oxlint.ps1') src scripts --deny-warnings }
-  Invoke-Step 'stylelint' { & (Join-Path $bin 'stylelint.ps1') 'src/**/*.css' }
-  Invoke-Step 'typecheck' { & (Join-Path $bin 'tsc.ps1') --noEmit }
+  Invoke-Step 'lint' { & $node $oxlint src scripts --deny-warnings }
+  Invoke-Step 'stylelint' { & $node $stylelint 'src/**/*.css' }
+  Invoke-Step 'typecheck' { & $node $tsc --noEmit }
   Invoke-Step 'test' { & $node $vp test --coverage }
-  Invoke-Step 'deadcode' { & (Join-Path $bin 'knip.ps1') }
-  Invoke-Step 'dupes' { & (Join-Path $bin 'jscpd.ps1') src }
+  Invoke-Step 'deadcode' { & $node $knip }
+  Invoke-Step 'dupes' { & $node $jscpd src }
   Invoke-Step 'docs' { & $node (Join-Path $PSScriptRoot 'docs-verify.mjs') all }
 
   Write-Host 'verify passed' -ForegroundColor Green

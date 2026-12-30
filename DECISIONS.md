@@ -9,7 +9,7 @@
 - 背景：规则副本一定会漂移。出现两份措辞不同的版本时，没有依据判断哪份生效，实际执行变成看谁最后写。
 - 被否决的替代方案与理由：把规则分散到各目录的局部 README —— 否决。同一件事会出现多份版本，且新人不知道从哪份读起。
 - 影响面：`AGENTS.md` 成为唯一入口；`README.md`、`DECISIONS.md`、`TASKS.md`、`MANIFEST.md` 只放事实，不承载规则。
-- 复核标准与复核时间：`grep -rl "npm run verify" --include="*.md" .` 只命中 `AGENTS.md` 与 `README.md`；2027-01-17 复核。
+- 复核标准与复核时间：当前 3.3.0 树中 `grep -rl "npm run verify" --include="*.md" .` 命中 9 个文件（`AGENTS.md`、`README.md`、`DECISIONS.md`、`TASKS.md`、`CHANGELOG.md` 与 `docs/` 下 4 份 runbook/索引），均为事实陈述、台账或命令记录而非重复规则；规则副本检查以 `git ls-files | grep -E '(^|/)(\.cursorrules|CLAUDE\.md|copilot-instructions\.md)$'` 输出为空为准；2027-01-17 复核。
 
 ## D-002 五份项目文档放仓库根目录
 
