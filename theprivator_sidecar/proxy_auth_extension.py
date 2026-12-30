@@ -88,6 +88,8 @@ def generate_proxy_auth_extension(
             # The config script carries the proxy password in clear text; keep it
             # owner-only instead of inheriting the umask (often 0022).
             os.chmod(temp_dir, 0o700)
+        elif not _restrict_windows_acl(temp_dir):
+            raise _extension_error()
 
         _write_json(temp_dir / MANIFEST_NAME, _manifest())
         _write_text(temp_dir / CONFIG_SCRIPT_NAME, _config_script(config))
@@ -318,9 +320,127 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def _write_text(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
-    if os.name != "nt":
-        os.chmod(path, 0o600)
+    """Create a credential-bearing file atomically with owner-only permissions.
+
+    ``write_text`` followed by ``chmod`` has a TOCTOU window: under the usual
+    0022 umask the file exists as 0644 until chmod runs, and on Windows there is
+    no POSIX mode to apply at all. Create with O_EXCL and mode 0600 in one call,
+    and on Windows replace the inherited DACL with an explicit current-user ACE.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if os.name == "posix":
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            descriptor = -1
+            handle.write(content)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if os.name == "nt" and not _restrict_windows_acl(path):
+        raise _extension_error()
+
+
+def _restrict_windows_acl(path: Path) -> bool:
+    """Replace a generated artifact's DACL with a current-user-only DACL."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _SidAndAttributes(ctypes.Structure):
+            _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+        class _TokenUser(ctypes.Structure):
+            _fields_ = [("User", _SidAndAttributes)]
+
+        class _Trustee(ctypes.Structure):
+            _fields_ = [
+                ("pMultipleTrustee", ctypes.c_void_p),
+                ("MultipleTrusteeOperation", ctypes.c_int),
+                ("TrusteeForm", ctypes.c_int),
+                ("TrusteeType", ctypes.c_int),
+                ("ptstrName", ctypes.c_void_p),
+            ]
+
+        class _ExplicitAccess(ctypes.Structure):
+            _fields_ = [
+                ("grfAccessPermissions", wintypes.DWORD),
+                ("grfAccessMode", ctypes.c_int),
+                ("grfInheritance", wintypes.DWORD),
+                ("Trustee", _Trustee),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        advapi32.OpenProcessToken.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+        ]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+        advapi32.GetLengthSid.restype = wintypes.UINT
+        advapi32.SetEntriesInAclW.argtypes = [
+            wintypes.ULONG,
+            ctypes.POINTER(_ExplicitAccess),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.SetEntriesInAclW.restype = wintypes.DWORD
+        advapi32.SetNamedSecurityInfoW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+        token = wintypes.HANDLE()
+        # TOKEN_QUERY
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+            return False
+        try:
+            buffer = ctypes.create_string_buffer(512)
+            needed = wintypes.DWORD()
+            # TokenUser = 1
+            if not advapi32.GetTokenInformation(token, 1, buffer, len(buffer), ctypes.byref(needed)):
+                return False
+            user = ctypes.cast(buffer, ctypes.POINTER(_TokenUser)).contents
+            sid_length = advapi32.GetLengthSid(user.User.Sid)
+            if not sid_length:
+                return False
+            sid_copy = ctypes.create_string_buffer(ctypes.string_at(user.User.Sid, sid_length))
+            access = _ExplicitAccess()
+            access.grfAccessPermissions = 0x001F01FF  # FILE_ALL_ACCESS
+            access.grfAccessMode = 1  # GRANT_ACCESS
+            access.grfInheritance = 0  # NO_INHERITANCE
+            access.Trustee.TrusteeForm = 0  # TRUSTEE_IS_SID
+            access.Trustee.TrusteeType = 1  # TRUSTEE_IS_USER
+            access.Trustee.ptstrName = ctypes.cast(sid_copy, ctypes.c_void_p)
+            acl = ctypes.c_void_p()
+            if advapi32.SetEntriesInAclW(1, ctypes.byref(access), None, ctypes.byref(acl)) != 0:
+                return False
+            try:
+                # SE_FILE_OBJECT | DACL_SECURITY_INFORMATION |
+                # PROTECTED_DACL_SECURITY_INFORMATION (0x80000000)
+                return advapi32.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, acl, None) == 0
+            finally:
+                kernel32.LocalFree(acl)
+        finally:
+            kernel32.CloseHandle(token)
+    except (ImportError, AttributeError, OSError, ValueError):
+        return False
 
 
 def _profile_key(profile_id: str) -> str:

@@ -331,3 +331,63 @@ def test_identity_and_proxy_auth_extensions_compose_with_webrtc_and_cdp_flags(tm
         assert chromium.status(tmp_path) == {"runningCount": 0, "profiles": [], "reconciled": []}
     finally:
         chromium.stop(tmp_path, profile["id"])
+
+
+def _windows_dacl_ace_count(path: Path) -> int:
+    import ctypes
+    from ctypes import wintypes
+
+    class _AclHeader(ctypes.Structure):
+        _fields_ = [
+            ("AclRevision", wintypes.BYTE),
+            ("Sbz1", wintypes.BYTE),
+            ("AclSize", wintypes.WORD),
+            ("AceCount", wintypes.WORD),
+            ("Sbz2", wintypes.WORD),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    p_dacl = ctypes.c_void_p()
+    # SE_FILE_OBJECT | DACL_SECURITY_INFORMATION
+    assert advapi32.GetNamedSecurityInfoW(str(path), 1, 0x4, None, None, ctypes.byref(p_dacl), None, None) == 0
+    return ctypes.cast(p_dacl, ctypes.POINTER(_AclHeader)).contents.AceCount
+
+
+def test_credential_files_are_created_atomically_with_owner_only_access(tmp_path, monkeypatch):
+    """No 0644 window under permissive umask, and no inherited Windows DACL."""
+    import os
+    import stat
+
+    from theprivator_sidecar import proxy_auth_extension as pae
+
+    opens: list[tuple[str, int, int]] = []
+    real_open = pae.os.open
+
+    def spy_open(path, flags, mode=0o777, *args, **kwargs):
+        opens.append((Path(path).name, flags, mode))
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(pae.os, "open", spy_open)
+    proxy = authenticated_http_proxy("http")
+    artifact = generate_proxy_auth_extension(tmp_path, "profile-id", proxy, build_proxy_runtime_plan(proxy))
+    config_path = artifact.extension_dir / CONFIG_SCRIPT_NAME
+
+    config_open = next((entry for entry in opens if entry[0] == CONFIG_SCRIPT_NAME), None)
+    assert config_open is not None
+    assert config_open[1] & os.O_CREAT and config_open[1] & os.O_EXCL
+    assert config_open[2] == 0o600
+    assert read_generated_config(artifact.extension_dir)["credentials"]["password"] == SENTINEL_PASSWORD
+
+    if os.name != "nt":
+        assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(artifact.extension_dir.stat().st_mode) == 0o700
+    else:
+        assert _windows_dacl_ace_count(config_path) == 1
+        assert _windows_dacl_ace_count(artifact.extension_dir) == 1

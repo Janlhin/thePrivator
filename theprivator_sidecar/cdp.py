@@ -133,13 +133,25 @@ def read_devtools_active_port(
         time.sleep(_bounded_poll_interval(poll_interval_seconds, deadline))
 
 
+def _local_http_get(url: str, *, timeout: float) -> Any:
+    """GET a loopback CDP URL without inheriting proxy environment variables.
+
+    ``requests.get`` uses a Session with ``trust_env=True``, so HTTP_PROXY /
+    HTTPS_PROXY would route ``127.0.0.1`` discovery through the user's proxy --
+    both breaking CDP and leaking the browser control channel to it.
+    """
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.get(url, timeout=timeout, allow_redirects=False)
+
+
 def discover_devtools_endpoint(
     user_data_dir: Union[str, Path],
     *,
     timeout_seconds: float = DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
     http_timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
-    http_get: HttpGet = requests.get,
+    http_get: HttpGet = _local_http_get,
 ) -> CdpEndpoint:
     """Discover and validate Chromium's browser-level CDP WebSocket URL."""
     deadline = time.monotonic() + max(0.0, timeout_seconds)
@@ -186,7 +198,7 @@ def discover_page_target_endpoint(
     timeout_seconds: float = DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
     http_timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
-    http_get: HttpGet = requests.get,
+    http_get: HttpGet = _local_http_get,
 ) -> CdpPageEndpoint:
     """Discover the first loopback page target for page-scoped CDP commands."""
     return _discover_page_target_endpoint(
@@ -206,7 +218,7 @@ def select_page_target_endpoint(
     timeout_seconds: float = DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
     http_timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
-    http_get: HttpGet = requests.get,
+    http_get: HttpGet = _local_http_get,
 ) -> CdpPageEndpoint:
     """Discover a loopback page target by validated CDP target id."""
     _validate_target_id(target_id)
@@ -229,7 +241,7 @@ def create_page_target_endpoint(
     timeout_seconds: float = DEFAULT_WS_TIMEOUT_SECONDS,
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
     http_timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
-    http_get: HttpGet = requests.get,
+    http_get: HttpGet = _local_http_get,
 ) -> CdpPageEndpoint:
     """Create a new page target and return its validated page endpoint.
 

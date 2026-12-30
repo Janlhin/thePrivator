@@ -1862,3 +1862,188 @@ def test_restore_session_replaces_the_positional_url(tmp_path, monkeypatch):
         assert "about:blank" not in argv
     finally:
         chromium.stop(store_root, profile_id)
+
+
+def _install_sleeping_browser(monkeypatch):
+    """A real cross-platform child process that ignores Chromium argv."""
+    monkeypatch.setattr(
+        chromium,
+        "discover_executable_with_brand",
+        lambda: (Path(sys.executable), chromium.BRAND_CHROMIUM),
+    )
+    monkeypatch.setattr(
+        chromium,
+        "build_launch_args",
+        lambda *_args, **_kwargs: [sys.executable, "-c", "import time; time.sleep(60)"],
+    )
+
+
+def _proxy_with_socks5_credentials():
+    return {
+        "proxyVersion": 1,
+        "mode": "fixedServer",
+        "protocol": "socks5",
+        "host": "proxy.example.invalid",
+        "port": 9050,
+        "credentials": {"username": "socks-user", "password": "socks-password"},
+    }
+
+
+def test_windows_stub_handoff_uses_surviving_pid_for_cdp_and_registration(tmp_path, monkeypatch):
+    """Edge's launcher stub exits, so CDP ownership must follow the browser PID."""
+    profile = create_profile(tmp_path)
+    ProfileStore(tmp_path).update_identity(profile["id"], curated_preset("windows-10-chrome-120"))
+    stub_pid = 4194303
+    browser_pid = os.getpid()
+
+    class StubProcess:
+        pid = stub_pid
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(chromium, "_spawn_chromium", lambda _args, *, owner_token: StubProcess())
+    monkeypatch.setattr(chromium, "is_process_alive", lambda pid: pid == browser_pid)
+    monkeypatch.setattr(chromium, "_find_launched_browser_pid", lambda _user_data_dir: browser_pid)
+    monkeypatch.setattr(chromium, "_reap_if_child", lambda _pid: False)
+    seen: dict[str, Any] = {}
+
+    def fake_discover(_user_data_dir, **kwargs):
+        seen.update(kwargs)
+        return CdpEndpoint(12345, "/devtools/browser/test", "ws://127.0.0.1:12345/devtools/browser/test")
+
+    monkeypatch.setattr(chromium, "discover_devtools_endpoint", fake_discover)
+    monkeypatch.setattr(chromium, "apply_identity_cdp_overrides", lambda *_a, **_kw: {"applied": []})
+
+    launched = chromium.launch(tmp_path, profile["id"])
+    try:
+        assert seen["browser_pid"] == browser_pid
+        assert launched["pid"] == browser_pid
+        record = chromium.RuntimeRegistry(tmp_path).read()[profile["id"]]
+        assert record.pid == browser_pid
+        assert record.create_time is not None
+    finally:
+        # The fake surviving browser is the test process itself; never stop it.
+        chromium.RuntimeRegistry(tmp_path).write({})
+
+
+def test_windows_stub_handoff_failure_rolls_back_stub_and_surviving_pid(tmp_path, monkeypatch):
+    profile = create_profile(tmp_path)
+    ProfileStore(tmp_path).update_identity(profile["id"], curated_preset("windows-10-chrome-120"))
+    stub_pid = 4194303
+    browser_pid = os.getpid()
+
+    class StubProcess:
+        pid = stub_pid
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(chromium, "_spawn_chromium", lambda _args, *, owner_token: StubProcess())
+    monkeypatch.setattr(chromium, "is_process_alive", lambda pid: pid == browser_pid)
+    monkeypatch.setattr(chromium, "_find_launched_browser_pid", lambda _user_data_dir: browser_pid)
+    monkeypatch.setattr(chromium, "_reap_if_child", lambda _pid: False)
+    stopped: list[int] = []
+    monkeypatch.setattr(chromium, "_stop_child_after_failed_launch", stopped.append)
+
+    def fail_discover(*_args, **_kwargs):
+        raise SidecarError(code=IDENTITY_CDP_FAILED, message="Identity CDP operation failed.")
+
+    monkeypatch.setattr(chromium, "discover_devtools_endpoint", fail_discover)
+
+    with pytest.raises(SidecarError) as exc_info:
+        chromium.launch(tmp_path, profile["id"])
+
+    assert_sidecar_error(exc_info, IDENTITY_CDP_FAILED)
+    assert stopped == [stub_pid, browser_pid]
+    assert chromium.RuntimeRegistry(tmp_path).read() == {}
+
+
+def test_none_sidecar_error_after_bridge_spawn_cleans_browser_bridge_and_ready_file(tmp_path, monkeypatch):
+    """RuntimeError/KeyboardInterrupt must not strand a credentialed bridge."""
+    profile = create_profile(tmp_path)
+    ProfileStore(tmp_path).update_proxy(profile["id"], _proxy_with_socks5_credentials())
+    _install_sleeping_browser(monkeypatch)
+
+    spawned: list[int] = []
+    real_popen = chromium.subprocess.Popen
+
+    def spy_popen(command, *args, **kwargs):
+        process = real_popen(command, *args, **kwargs)
+        spawned.append(process.pid)
+        return process
+
+    monkeypatch.setattr(chromium.subprocess, "Popen", spy_popen)
+    monkeypatch.setattr(ProfileStore, "record_launch", lambda _self, _pid, _started: (_ for _ in ()).throw(RuntimeError("simulated store failure")))
+
+    with pytest.raises(RuntimeError, match="simulated store failure"):
+        chromium.launch(tmp_path, profile["id"])
+
+    assert len(spawned) >= 2, "expected a browser and a bridge process"
+    for pid in spawned:
+        assert not chromium.is_process_alive(pid), f"process {pid} was left orphaned"
+    assert list((tmp_path / "profile-store" / "runtime" / "proxy-bridges").rglob("*.ready.json")) == []
+    assert chromium.RuntimeRegistry(tmp_path).read() == {}
+
+
+def test_ready_file_is_removed_after_normal_socks5_launch_and_stop(tmp_path, monkeypatch):
+    profile = create_profile(tmp_path)
+    ProfileStore(tmp_path).update_proxy(profile["id"], _proxy_with_socks5_credentials())
+    _install_sleeping_browser(monkeypatch)
+
+    chromium.launch(tmp_path, profile["id"])
+    ready_files = list((tmp_path / "profile-store" / "runtime" / "proxy-bridges").rglob("*.ready.json"))
+    try:
+        assert len(ready_files) == 1
+        record = chromium.RuntimeRegistry(tmp_path).read()[profile["id"]]
+        assert record.proxy_bridge_pid is not None
+    finally:
+        chromium.stop(tmp_path, profile["id"])
+
+    assert ready_files[0].exists() is False
+    assert list((tmp_path / "profile-store" / "runtime" / "proxy-bridges").rglob("*.ready.json")) == []
+
+
+def test_stale_create_time_and_owner_token_never_kill_a_reused_pid(tmp_path, monkeypatch):
+    """A registry PID with different create time or owner must be reconciled, not killed."""
+    profile = create_profile(tmp_path)
+    _install_sleeping_browser(monkeypatch)
+    launched = chromium.launch(tmp_path, profile["id"])
+    browser_pid = launched["pid"]
+    registry = chromium.RuntimeRegistry(tmp_path)
+    record = registry.read()[profile["id"]]
+    try:
+        assert record.create_time == pytest.approx(chromium._process_create_time(browser_pid))
+        assert chromium._process_owner_token(browser_pid) == record.owner_token
+        assert chromium._record_is_alive(record) is True
+
+        stale_time = chromium.RuntimeRecord(
+            profile_id=record.profile_id,
+            pid=record.pid,
+            started_at=record.started_at,
+            user_data_dir=record.user_data_dir,
+            owner_token=record.owner_token,
+            brand=record.brand,
+            create_time=record.create_time - 1000.0,
+        )
+        registry.write({profile["id"]: stale_time})
+        assert chromium._record_is_alive(stale_time) is False
+        assert chromium.status(tmp_path)["runningCount"] == 0
+        assert chromium.is_process_alive(browser_pid), "reconcile killed a live process on a stale record"
+
+        stale_owner = chromium.RuntimeRecord(
+            profile_id=record.profile_id,
+            pid=record.pid,
+            started_at=record.started_at,
+            user_data_dir=record.user_data_dir,
+            owner_token="some-other-owner-token",
+            brand=record.brand,
+            create_time=record.create_time,
+        )
+        registry.write({profile["id"]: stale_owner})
+        stopped = chromium.stop(tmp_path, profile["id"])
+        assert stopped["termination"] == "reconciled"
+        assert chromium.is_process_alive(browser_pid), "stop killed a process with a different owner token"
+    finally:
+        registry.write({})
+        chromium._stop_process_tree(browser_pid)

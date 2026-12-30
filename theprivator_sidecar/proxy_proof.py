@@ -1164,11 +1164,17 @@ def _tunnel_pair(client: socket.socket, upstream: socket.socket, *, timeout_seco
 
 
 def _relay_until_eof(source: socket.socket, destination: socket.socket) -> None:
-    while True:
-        chunk = source.recv(8192)
-        if not chunk:
-            break
-        destination.sendall(chunk)
+    try:
+        while True:
+            chunk = source.recv(8192)
+            if not chunk:
+                break
+            destination.sendall(chunk)
+    except OSError:
+        # A peer that disconnects mid-relay is a normal local closure. Letting
+        # OSError escape makes the outer handler record a connectivity failure
+        # and try to append a 502 after response bytes were already sent.
+        return
 
 
 def _read_until(sock: socket.socket, marker: bytes, max_bytes: int) -> bytes:

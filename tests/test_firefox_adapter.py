@@ -47,11 +47,64 @@ def test_socks5_proxy_credentials_map_to_native_preferences_without_bridge():
         "network.proxy.type": 1,
         "network.proxy.socks": "127.0.0.1",
         "network.proxy.socks_port": 1080,
+        "network.proxy.socks_remote_dns": True,
         "network.proxy.socks_username": "edge-user",
         "network.proxy.socks_password": "edge-pass",
     }
     # The Firefox path must not pull in the Chromium SOCKS5 relay bridge.
     assert not hasattr(firefox, "proxy_bridge")
+
+
+@pytest.mark.parametrize("protocol", ["http", "https"])
+def test_http_proxy_credentials_and_https_origin_route_map_to_native_preferences(protocol):
+    proxy = {
+        "proxyVersion": 1,
+        "mode": "fixedServer",
+        "protocol": protocol,
+        "host": "proxy.example.invalid",
+        "port": 8080,
+        "credentials": {"username": "http-user", "password": "http-pass"},
+    }
+
+    preferences = firefox.firefox_proxy_preferences(proxy)
+
+    assert preferences == {
+        "network.proxy.type": 1,
+        "network.proxy.http": "proxy.example.invalid",
+        "network.proxy.http_port": 8080,
+        "network.proxy.ssl": "proxy.example.invalid",
+        "network.proxy.ssl_port": 8080,
+        "network.proxy.http_username": "http-user",
+        "network.proxy.http_password": "http-pass",
+        "signon.autologin.proxy": True,
+    }
+    assert "network.proxy.socks_username" not in preferences
+    assert "network.proxy.socks_password" not in preferences
+
+
+def test_cookie_origin_follows_secure_flag(tmp_path):
+    db_path = tmp_path / "cookies.sqlite"
+    firefox.write_cookies_sqlite(
+        db_path,
+        [
+            CookieDTO(
+                domain="example.com", host_only=True, path="/", name="secure", value="1",
+                secure=True, http_only=False, expires_unix=None, same_site="lax", priority="medium",
+            ),
+            CookieDTO(
+                domain="example.com", host_only=True, path="/", name="plain", value="2",
+                secure=False, http_only=False, expires_unix=None, same_site="lax", priority="medium",
+            ),
+        ],
+    )
+
+    connection = sqlite3.connect(db_path)
+    try:
+        origins = dict(connection.execute("SELECT name, origin FROM cookies").fetchall())
+    finally:
+        connection.close()
+
+    assert origins == {"secure": "https://example.com", "plain": "http://example.com"}
 
 
 def test_read_missing_cookie_database_returns_empty(tmp_path):

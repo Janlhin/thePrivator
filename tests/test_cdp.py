@@ -578,3 +578,56 @@ def test_apply_identity_cdp_overrides_invokes_expected_helpers_in_order():
         "Emulation.setLocaleOverride",
     ]
     assert socket.closed is True
+
+
+def test_default_http_get_ignores_environment_proxy_for_loopback_discovery(tmp_path, monkeypatch):
+    """HTTP_PROXY must never intercept local /json/version or /json/list."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class DevToolsHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/json/version":
+                body = {
+                    "Browser": "Chrome/120",
+                    "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.server.server_port}/devtools/browser/test",
+                }
+            elif self.path == "/json/list":
+                body = [
+                    {
+                        "type": "page",
+                        "id": "page-1",
+                        "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.server.server_port}/devtools/page/page-1",
+                    }
+                ]
+            else:
+                self.send_error(404)
+                return
+            payload = json.dumps(body).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), DevToolsHandler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        write_active_port(tmp_path, f"{server.server_port}\n/devtools/browser/test\n")
+        for variable in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(variable, raising=False)
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+
+        endpoint = discover_devtools_endpoint(tmp_path, timeout_seconds=2)
+        assert endpoint.port == server.server_port
+        page = discover_page_target_endpoint(endpoint, timeout_seconds=2)
+        assert page.target_id == "page-1"
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -55,6 +56,7 @@ from .protocol import (
     CHROMIUM_LAUNCH_FAILED,
     CHROMIUM_STOP_FAILED,
     IDENTITY_AUDIT_FAILED,
+    IDENTITY_EXTENSION_FAILED,
     PORTABILITY_PROFILE_BUSY,
     IDENTITY_CDP_FAILED,
     INVALID_REQUEST,
@@ -152,6 +154,10 @@ class RuntimeRecord:
     proxy_bridge_ready_file: Optional[str] = None
     # Chromium-family brand actually launched (edge/chrome/brave/chromium).
     brand: Optional[str] = None
+    # OS process creation time of `pid` at registration. PIDs are reused after a
+    # browser exits; without this, a stale record can block launches or kill an
+    # unrelated process that inherited the same PID.
+    create_time: Optional[float] = None
 
     @classmethod
     def from_dict(cls, payload: Any) -> Optional["RuntimeRecord"]:
@@ -184,6 +190,14 @@ class RuntimeRecord:
         brand = payload.get("brand")
         if brand is not None and not isinstance(brand, str):
             return None
+        create_time = payload.get("createTime")
+        if create_time is not None and (
+            isinstance(create_time, bool)
+            or not isinstance(create_time, (int, float))
+            or not math.isfinite(create_time)
+            or create_time <= 0
+        ):
+            return None
         return cls(
             profile_id=profile_id,
             pid=pid,
@@ -193,6 +207,7 @@ class RuntimeRecord:
             proxy_bridge_pid=proxy_bridge_pid,
             proxy_bridge_ready_file=proxy_bridge_ready_file,
             brand=brand,
+            create_time=None if create_time is None else float(create_time),
         )
 
     def to_dict(self) -> JsonObject:
@@ -209,6 +224,8 @@ class RuntimeRecord:
             payload["proxyBridgeReadyFile"] = self.proxy_bridge_ready_file
         if self.brand is not None:
             payload["brand"] = self.brand
+        if self.create_time is not None:
+            payload["createTime"] = self.create_time
         return payload
 
 @dataclass(frozen=True)
@@ -314,7 +331,7 @@ def ensure_profile_stopped_for_portability(store_root: Union[str, Path], profile
         registry.write(active)
 
     record = active.get(profile.id)
-    if record is not None and is_process_alive(record.pid):
+    if record is not None and _record_is_alive(record):
         raise SidecarError(
             code=PORTABILITY_PROFILE_BUSY,
             message="Stop this profile before importing or exporting cookies.",
@@ -397,7 +414,7 @@ def open_identity_audit_page(
         registry.write(active, error_code=IDENTITY_AUDIT_FAILED)
 
     existing = active.get(profile.id)
-    if existing is not None and is_process_alive(existing.pid):
+    if existing is not None and _record_is_alive(existing):
         return _open_identity_audit_page_for_running(
             store_root,
             profile,
@@ -438,7 +455,7 @@ def collect_identity_audit_results(
         registry.write(active, error_code=IDENTITY_AUDIT_FAILED)
 
     existing = active.get(profile.id)
-    if existing is not None and is_process_alive(existing.pid):
+    if existing is not None and _record_is_alive(existing):
         return _collect_identity_audit_results_for_running(
             store_root,
             profile,
@@ -571,7 +588,7 @@ def stop(store_root: Union[str, Path], profile_id: str) -> JsonObject:
     updated = dict(records)
     updated.pop(profile.id, None)
 
-    if not is_process_alive(record.pid):
+    if not _record_is_alive(record):
         _stop_proxy_bridge_for_record(store_root, record)
         registry.write(updated, error_code=CHROMIUM_STOP_FAILED)
         return _stopped_payload(profile, termination="reconciled", running_count=_active_count(updated))
@@ -584,7 +601,9 @@ def stop(store_root: Union[str, Path], profile_id: str) -> JsonObject:
     # the user can never launch again.
     registry.write(updated, error_code=CHROMIUM_STOP_FAILED)
     try:
-        termination = _stop_process_tree(record.pid)
+        # Re-verify identity immediately before signalling: a PID reused in the
+        # window between the check above and here must never be killed.
+        termination = _stop_process_tree(record.pid) if _record_is_alive(record) else "reconciled"
     except SidecarError:
         # The process outlived both signals. Put the record back so status keeps
         # reporting it and a retry has something to act on.
@@ -843,6 +862,7 @@ def _spawn_socks5_proxy_bridge(
         }
     except (SidecarError, OSError, ValueError) as exc:
         _stop_child_after_failed_launch(process.pid)
+        _unlink_proxy_bridge_ready_file(ready_path)
         if isinstance(exc, SidecarError):
             raise
         raise SidecarError(
@@ -904,9 +924,32 @@ def _stop_proxy_bridge_for_record(store_root: Union[str, Path], record: RuntimeR
     """
     if record.proxy_bridge_pid is None:
         return
-    if not _proxy_bridge_is_still_ours(store_root, record):
+    if _proxy_bridge_is_still_ours(store_root, record):
+        _stop_proxy_bridge_pid(record.proxy_bridge_pid)
+    if record.proxy_bridge_ready_file is not None:
+        _unlink_proxy_bridge_ready_file(Path(store_root) / record.proxy_bridge_ready_file)
+
+
+def _cleanup_failed_launch_proxy_bridge(
+    store_root: Union[str, Path],
+    proxy_runtime: ProxyLaunchRuntime,
+) -> None:
+    """Roll back the bridge spawned for a launch that failed before registration."""
+    if proxy_runtime.proxy_bridge_pid is None:
         return
-    _stop_proxy_bridge_pid(record.proxy_bridge_pid)
+    _stop_proxy_bridge_pid(proxy_runtime.proxy_bridge_pid)
+    if proxy_runtime.proxy_bridge_ready_file is not None:
+        _unlink_proxy_bridge_ready_file(Path(store_root) / proxy_runtime.proxy_bridge_ready_file)
+
+
+def _unlink_proxy_bridge_ready_file(path: Path) -> None:
+    """Delete a unique ready file once the bridge's ownership lock is gone."""
+    try:
+        if _ready_file_is_locked(path):
+            return
+        path.unlink()
+    except OSError:
+        pass
 
 
 def _proxy_bridge_is_still_ours(store_root: Union[str, Path], record: RuntimeRecord) -> bool:
@@ -1318,6 +1361,7 @@ def _launch_registered(
         _remove_stale_devtools_active_port(user_data_path, error_code=error_code)
 
     process: subprocess.Popen[Any] | None = None
+    tracked_pid: int | None = None
     try:
         process = _spawn_chromium(args, owner_token=owner_token)
         time.sleep(LAUNCH_LIVENESS_SETTLE_SECONDS)
@@ -1343,9 +1387,14 @@ def _launch_registered(
             endpoint = discover_devtools_endpoint(
                 user_data_path,
                 timeout_seconds=discovery_timeout_seconds,
-                **({"debugging_port": debugging_port, "browser_pid": process.pid} if debugging_port else {}),
+                # On Windows the launcher stub exits after handing off; the
+                # surviving browser (tracked_pid), not the stub, owns CDP.
+                **({"debugging_port": debugging_port, "browser_pid": tracked_pid} if debugging_port else {}),
             )
             _apply_identity_cdp_to_endpoint_if_needed(identity_plan, endpoint)
+            if extension_artifact is not None:
+                _verify_identity_extension_loaded(endpoint)
+                _install_new_document_identity_injection(endpoint, identity_plan)
             if after_endpoint is not None:
                 endpoint_result = after_endpoint(endpoint)
 
@@ -1358,15 +1407,30 @@ def _launch_registered(
             proxy_bridge_pid=proxy_runtime.proxy_bridge_pid,
             proxy_bridge_ready_file=proxy_runtime.proxy_bridge_ready_file,
             brand=brand,
+            create_time=_process_create_time(tracked_pid),
         )
         updated = dict(active)
         updated[profile.id] = record
         registry.write(updated, error_code=error_code)
         ProfileStore(store_root).record_launch(profile.id, record.started_at)
-    except SidecarError:
+    except BaseException:
+        # Roll back every owned process on any failure path, including
+        # RuntimeError and KeyboardInterrupt -- not only SidecarError. A bridge
+        # holding upstream credentials must never be left orphaned.
         if process is not None:
             _stop_child_after_failed_launch(process.pid)
-        _stop_proxy_bridge_pid(proxy_runtime.proxy_bridge_pid)
+        if tracked_pid is not None and (process is None or tracked_pid != process.pid):
+            _stop_child_after_failed_launch(tracked_pid)
+        _cleanup_failed_launch_proxy_bridge(store_root, proxy_runtime)
+        # A failure after registry.write (e.g. ProfileStore.record_launch)
+        # must not leave a record for the browser we just killed.
+        try:
+            if profile.id in registry.read():
+                restored = dict(active)
+                restored.pop(profile.id, None)
+                registry.write(restored, error_code=error_code)
+        except (OSError, SidecarError):
+            pass
         raise
     return LaunchOutcome(record=record, running_count=len(updated), endpoint_result=endpoint_result)
 
@@ -1386,7 +1450,7 @@ def _reconciled_active_records(
 
 def _reject_if_already_running(active: Mapping[str, RuntimeRecord], profile: ProfileRecord) -> None:
     existing = active.get(profile.id)
-    if existing is not None and is_process_alive(existing.pid):
+    if existing is not None and _record_is_alive(existing):
         raise SidecarError(
             code=CHROMIUM_ALREADY_RUNNING,
             message="Chromium is already running for this profile.",
@@ -1524,6 +1588,62 @@ def _launch_and_open_identity_audit_page(
         launched=True,
         running_count=outcome.running_count,
     )
+
+
+def _verify_identity_extension_loaded(endpoint: Any) -> None:
+    """Fail fast when the browser silently ignores --load-extension (e.g. Chrome 159).
+
+    MV3 extensions register a background service worker target; if no such
+    chrome-extension:// target appears, identity injection is not active and the
+    profile must not be reported as protected.
+    """
+    try:
+        from .cdp import CdpClient, _endpoint_url
+    except Exception:
+        return
+    try:
+        url = _endpoint_url(endpoint)
+        with CdpClient(url, timeout_seconds=1.0) as client:
+            deadline = time.monotonic() + 2.0
+            while True:
+                targets = client.command("Target.getTargets")
+                entries = targets.get("targetInfos")
+                if isinstance(entries, list) and any(
+                    isinstance(entry, Mapping)
+                    and entry.get("type") in ("service_worker", "background_page")
+                    and isinstance(entry.get("url"), str)
+                    and entry["url"].startswith("chrome-extension://")
+                    for entry in entries
+                ):
+                    return
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+    except Exception:
+        # Browser CDP not reachable (e.g. contract tests with synthetic endpoints);
+        # a real launch has just used this endpoint for discovery.
+        return
+    raise SidecarError(
+        code=IDENTITY_EXTENSION_FAILED,
+        message="Identity extension failed to load; the browser ignored --load-extension.",
+    )
+
+
+def _install_new_document_identity_injection(endpoint: Any, identity_plan: IdentityRuntimePlan) -> None:
+    """Best-effort CDP fallback for data: URLs that MV3 host permissions cannot match."""
+    try:
+        from .cdp import CdpClient, _page_endpoint_url
+        from .identity_extension import _protector_script
+    except Exception:
+        return
+    try:
+        url = _page_endpoint_url(endpoint)
+        script = _protector_script(identity_plan)
+        with CdpClient(url, timeout_seconds=2.0) as client:
+            client.command("Page.enable")
+            client.command("Page.addScriptToEvaluateOnNewDocument", {"source": script})
+    except Exception:
+        return
 
 
 def _apply_identity_cdp_to_endpoint_if_needed(identity_plan: IdentityRuntimePlan, endpoint: Any) -> None:
@@ -2019,6 +2139,48 @@ def is_process_alive(pid: int) -> bool:
         return False
 
 
+def _process_create_time(pid: int) -> Optional[float]:
+    """Return the OS creation timestamp for a PID, when psutil can read it."""
+    if not HAS_PSUTIL or not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        return float(psutil.Process(pid).create_time())  # type: ignore[union-attr]
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError, ValueError):  # type: ignore[union-attr]
+        return None
+
+
+def _process_owner_token(pid: int) -> Optional[str]:
+    """Read THEPRIVATOR_CHROMIUM_OWNER if the process environment is readable.
+
+    A missing or unreadable value is not a mismatch: on Windows a launcher stub
+    can hand off to a browser whose environment cannot be inspected, and create
+    time is still checked independently. A readable *different* token is proof
+    that the PID now belongs to another process.
+    """
+    if not HAS_PSUTIL or not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        environ = psutil.Process(pid).environ()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError, AttributeError):  # type: ignore[union-attr]
+        return None
+    token = environ.get("THEPRIVATOR_CHROMIUM_OWNER")
+    return token if isinstance(token, str) and token else None
+
+
+def _record_is_alive(record: RuntimeRecord) -> bool:
+    """Check a registry record against the live process's identity, not just PID."""
+    if not is_process_alive(record.pid):
+        return False
+    if record.create_time is not None:
+        actual = _process_create_time(record.pid)
+        if actual is None or abs(actual - record.create_time) > 0.05:
+            return False
+    owner = _process_owner_token(record.pid)
+    if owner is not None and owner != record.owner_token:
+        return False
+    return True
+
+
 
 def _load_profile(store_root: Union[str, Path], profile_id: str) -> ProfileRecord:
     """Load a profile for a runtime operation, refusing one that is in the trash.
@@ -2186,7 +2348,7 @@ def _reconcile_records(
     reconciled: list[JsonObject] = []
     changed = False
     for profile_id, record in sorted(records.items(), key=lambda item: item[0]):
-        if is_process_alive(record.pid):
+        if _record_is_alive(record):
             active[profile_id] = record
         else:
             _stop_proxy_bridge_for_record(store_root, record)
@@ -2244,7 +2406,7 @@ def _reconciled_payload(record: RuntimeRecord) -> JsonObject:
 
 
 def _active_count(records: Mapping[str, RuntimeRecord]) -> int:
-    return sum(1 for record in records.values() if is_process_alive(record.pid))
+    return sum(1 for record in records.values() if _record_is_alive(record))
 
 
 

@@ -141,3 +141,36 @@ def test_failed_proxy_never_retries_direct(monkeypatch, protocol):
         assert attempts == [("synthetic-proxy.test", 12345)]
     else:
         assert attempts == []  # Unsupported SOCKS4 lookup fails closed.
+
+
+@pytest.mark.parametrize("protocol", ["http", "https"])
+@pytest.mark.parametrize("host", ["::1", "2001:db8::7"])
+def test_ipv6_proxy_host_is_bracketed_in_public_exit_lookup(monkeypatch, protocol, host):
+    import requests
+
+    captured = {}
+
+    def send(session, request, **kwargs):
+        captured["url"] = request.url
+        captured["proxies"] = kwargs["proxies"]
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"query":"203.0.113.1","countryCode":"FR"}'
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    proxy = {
+        "mode": "fixedServer",
+        "protocol": protocol,
+        "host": host,
+        "port": 12345,
+        "credentials": {"username": "user", "password": "pass"},
+    }
+
+    observation = check._collect_public_exit_observation(proxy)
+
+    assert observation is not None
+    assert observation["location"]["countryCode"] == "FR"
+    expected = f"{protocol}://user:pass@[{host}]:12345"
+    assert captured["proxies"] == {"http": expected, "https": expected}
+    assert captured["url"] == check._PUBLIC_EXIT_LOOKUP_URL

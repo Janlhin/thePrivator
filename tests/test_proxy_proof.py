@@ -294,3 +294,56 @@ def test_managed_fixture_tests_do_not_depend_on_ignored_or_public_resources(tmp_
     assert "public checker" not in encoded.lower()
     assert ".gsd" not in encoded
     assert_no_proxy_secret_leak(proof)
+
+
+def test_relay_until_eof_treats_client_disconnect_as_normal_completion():
+    from theprivator_sidecar import proxy_proof as proof
+
+    class DisconnectingSource:
+        def __init__(self):
+            self.sent = False
+
+        def recv(self, _size):
+            if not self.sent:
+                self.sent = True
+                return b"response-bytes"
+            return b""
+
+    class BrokenDestination:
+        def sendall(self, _chunk):
+            raise OSError("client disconnected")
+
+    proof._relay_until_eof(DisconnectingSource(), BrokenDestination())
+
+
+def test_http_fixture_does_not_append_502_after_relay_oserror(monkeypatch):
+    from theprivator_sidecar import proxy_proof as proof
+
+    real_relay = proof._relay_until_eof
+
+    def disconnecting_relay(source, destination):
+        class BrokenDestination:
+            def sendall(self, _chunk):
+                raise OSError("client disconnected")
+
+        return real_relay(source, BrokenDestination())
+
+    monkeypatch.setattr(proof, "_relay_until_eof", disconnecting_relay)
+
+    with ProxyProofTargetServer() as target:
+        with HttpProxyFixture(
+            target_host=DEFAULT_PROOF_TARGET_HOST,
+            target_port=DEFAULT_PROOF_TARGET_PORT,
+            target_address=target.local_address,
+        ) as proxy:
+            response = http_proxy_request(
+                proxy.local_address,
+                f"http://{DEFAULT_PROOF_TARGET_HOST}{PROXY_PROOF_PATH}",
+            )
+            observations = wait_for_observation(
+                proxy.observations,
+                lambda items: any(item.get("status") == HTTPStatus.OK for item in items),
+            )
+
+    assert b"502 Bad Gateway" not in response
+    assert not any(item.get("status") == "connectivity-failed" for item in observations)
