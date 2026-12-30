@@ -198,4 +198,10 @@ export const ZH_LABELS: Readonly<Record<string, string>> = {
   "Proxy host is too long.": "代理主机过长。",
   "Saved proxy mode is unsupported; choose Direct or Fixed server before checking or saving.":
     "已保存的代理模式不受支持；请先选择直连或固定服务器，再检查或保存。",
+
+  // Accessible column headers and counted sidebar labels
+  Select: "选择",
+  Actions: "操作",
+  "{label}, {count} profile": "{label}，{count} 个环境",
+  "{label}, {count} profiles": "{label}，{count} 个环境",
 };

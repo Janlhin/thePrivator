@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { t } from "../../i18n";
 import { getSidecarHealth, lookupDiagnosticDetail, normalizeSidecarError } from "../../sidecar/client";
@@ -20,6 +20,16 @@ export function DiagnosticsSettings() {
   const [lookup, setLookup] = useState<DiagnosticLookupResult | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const sequenceRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sequenceRef.current += 1;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -39,22 +49,26 @@ export function DiagnosticsSettings() {
 
   const look = useCallback(() => {
     const trimmed = reference.trim();
-    if (trimmed.length === 0) {
+    if (trimmed.length === 0 || busy) {
       return;
     }
+    const sequence = ++sequenceRef.current;
     setBusy(true);
     setLookupError(null);
     void (async () => {
       try {
-        setLookup(await lookupDiagnosticDetail(trimmed));
+        const result = await lookupDiagnosticDetail(trimmed);
+        if (!mountedRef.current || sequenceRef.current !== sequence) return;
+        setLookup(result);
       } catch (caught) {
+        if (!mountedRef.current || sequenceRef.current !== sequence) return;
         setLookup(null);
         setLookupError(normalizeSidecarError(caught).message);
       } finally {
-        setBusy(false);
+        if (mountedRef.current && sequenceRef.current === sequence) setBusy(false);
       }
     })();
-  }, [reference]);
+  }, [busy, reference]);
 
   return (
     <div className={styles.page}>
@@ -111,10 +125,11 @@ export function DiagnosticsSettings() {
             <input
               type="text"
               value={reference}
+              disabled={busy}
               placeholder="sidecar-0a1b2c3d4e5f"
               onChange={(event) => setReference(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter") {
+                if (event.key === "Enter" && !busy) {
                   event.preventDefault();
                   look();
                 }

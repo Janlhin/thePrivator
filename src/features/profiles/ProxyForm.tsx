@@ -6,6 +6,7 @@ import { parseProxyClipboard } from "../../proxyClipboard";
 import {
   DEFAULT_PROXY_PROTOCOL,
   FIXED_PROXY_PROTOCOL_OPTIONS,
+  MAX_PROXY_CREDENTIAL_LENGTH,
   type ProxyCredentialDraftMode,
   type ProxyDraftState,
   updateProxyDraftCredentialField,
@@ -207,7 +208,7 @@ export function ProxyForm({ draft, onChange }: ProxyFormProps) {
 
           {draft.errors.credentials === undefined ? null : (
             <p className={styles.error} role="alert">
-              {t(draft.errors.credentials)}
+              {t(draft.errors.credentials, { max: MAX_PROXY_CREDENTIAL_LENGTH })}
             </p>
           )}
 

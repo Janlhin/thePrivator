@@ -67,7 +67,7 @@ export const FIXED_PROXY_PROTOCOL_OPTIONS: ProxyProtocolOption[] = [
 ];
 
 const SUPPORTED_PROXY_PROTOCOLS = new Set<ProxyProtocol>(FIXED_PROXY_PROTOCOL_OPTIONS.map((option) => option.value));
-const MAX_PROXY_CREDENTIAL_LENGTH = 512;
+export const MAX_PROXY_CREDENTIAL_LENGTH = 512;
 
 export function createProxyDraftState(summary: ProfileProxySummary | null | undefined): ProxyDraftState {
   if (!isRecord(summary) || summary.mode === "direct" || typeof summary.mode !== "string") {
@@ -326,7 +326,9 @@ function parseCredentials(
     draft.credentialUsername.length > MAX_PROXY_CREDENTIAL_LENGTH ||
     draft.credentialPassword.length > MAX_PROXY_CREDENTIAL_LENGTH
   ) {
-    errors.credentials = `Replacement proxy credentials must be ${MAX_PROXY_CREDENTIAL_LENGTH} characters or fewer.`;
+    // A placeholder rather than an interpolated number so the dictionary can
+    // translate the whole sentence (ProxyForm passes {max} when rendering).
+    errors.credentials = "Replacement proxy credentials must be {max} characters or fewer.";
     return undefined;
   }
 

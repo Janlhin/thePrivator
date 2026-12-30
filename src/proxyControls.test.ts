@@ -210,6 +210,20 @@ describe("proxy control helpers", () => {
     }
   });
 
+  it("keeps the credential length limit as a translatable placeholder", () => {
+    let draft = createProxyDraftState(fixedProxySummary({ credentialState: "configured" }));
+    draft = updateProxyDraftCredentialMode(draft, "replace");
+    draft = updateProxyDraftCredentialField(draft, "username", "u".repeat(600));
+    draft = updateProxyDraftCredentialField(draft, "password", "p");
+
+    const parsed = parseProxyDraftState(draft);
+
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) {
+      expect(parsed.errors.credentials).toBe("Replacement proxy credentials must be {max} characters or fewer.");
+    }
+  });
+
   it("does not propagate impossible public proxy modes or protocols into sidecar drafts", () => {
     const unsupportedMode = createProxyDraftState({
       proxyVersion: 1,

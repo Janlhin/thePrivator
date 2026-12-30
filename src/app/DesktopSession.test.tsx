@@ -1,6 +1,6 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
-import { DesktopSession } from "./DesktopSession";
+import { DesktopSession, VAULT_CHANGED } from "./DesktopSession";
 const api = vi.hoisted(() => ({
   getMachineInfo: vi.fn(),
   getPreferences: vi.fn(),
@@ -47,4 +47,33 @@ it("keeps the library unmounted until a successful password unlock", async () =>
   fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
   await screen.findByText("Profile library");
   expect(api.vaultOperation).toHaveBeenLastCalledWith("unlock", "correct123");
+});
+it("ignores a slow bootstrap status that arrives after a newer locked status", async () => {
+  let releaseBootstrap: ((value: unknown) => void) | undefined;
+  api.vaultOperation.mockImplementation((action: string) => {
+    if (action !== "status") return Promise.reject(new Error(`unexpected ${action}`));
+    if (releaseBootstrap === undefined) {
+      return new Promise((resolve) => {
+        releaseBootstrap = resolve;
+      });
+    }
+    return Promise.resolve({ enabled: true, locked: true, recoveryRequired: false });
+  });
+
+  render(
+    <DesktopSession>
+      <div>Profile library</div>
+    </DesktopSession>,
+  );
+  await waitFor(() => expect(releaseBootstrap).toBeTypeOf("function"));
+
+  act(() => {
+    window.dispatchEvent(new Event(VAULT_CHANGED));
+  });
+  await screen.findByLabelText("PIN or password");
+
+  await act(async () => {
+    releaseBootstrap?.({ enabled: false, locked: false, recoveryRequired: false });
+  });
+  expect(screen.queryByText("Profile library")).not.toBeInTheDocument();
 });

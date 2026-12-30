@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 
-import { ProfileEditor } from "./ProfileEditor";
+import { ProfileEditor, useLatestAsyncGuard } from "./ProfileEditor";
 
 // Only the bridge is mocked, so client.ts validates every payload this editor
 // sends and every response it reads, exactly as it would in the app.
@@ -326,6 +326,40 @@ describe("ProfileEditor, editing an existing profile", () => {
     );
   });
 
+  it("keeps a trailing empty line when Enter is pressed in the startup textareas", async () => {
+    allSaveCommandsSucceed();
+    const onSaved = vi.fn();
+
+    render(<ProfileEditor profileId={PROFILE_ID} onClose={vi.fn()} onSaved={onSaved} />);
+    await screen.findByLabelText("Name");
+    fireEvent.click(screen.getByRole("tab", { name: /startup/i }));
+
+    const pages = screen.getByLabelText("Start pages");
+    fireEvent.change(pages, { target: { value: "https://a.test" } });
+    fireEvent.change(pages, { target: { value: "https://a.test\n" } });
+    expect(pages).toHaveValue("https://a.test\n");
+    fireEvent.change(pages, { target: { value: "https://a.test\nhttps://b.test" } });
+    expect(pages).toHaveValue("https://a.test\nhttps://b.test");
+
+    const args = screen.getByLabelText("Command line switches");
+    fireEvent.change(args, { target: { value: "--flag-a" } });
+    fireEvent.change(args, { target: { value: "--flag-a\n" } });
+    expect(args).toHaveValue("--flag-a\n");
+    fireEvent.change(args, { target: { value: "--flag-a\n--flag-b" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(PROFILE_ID));
+    expect(mockInvoke).toHaveBeenCalledWith("profiles_launch_update", {
+      profileId: PROFILE_ID,
+      launch: {
+        startupBehavior: "customUrls",
+        startUrls: ["https://a.test", "https://b.test"],
+        args: ["--flag-a", "--flag-b"],
+      },
+    });
+  });
+
   it("leaves a saved proxy alone when the edit was somewhere else", async () => {
     // The stored password is never loaded into the form, so the proxy draft
     // cannot be turned back into a payload until the user re-enters it. Writing
@@ -447,6 +481,58 @@ describe("ProfileEditor, creating a profile", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(mockInvoke).not.toHaveBeenCalledWith("profiles_create", expect.anything());
   });
+
+  it("retries a partially saved new profile against the created id instead of creating a duplicate", async () => {
+    let proxyShouldFail = true;
+    let saved = record({ name: "Banking" });
+    mockInvoke.mockImplementation((command, args) => {
+      if (command === "profiles_create") return Promise.resolve(mutation(saved));
+      if (command === "profiles_proxy_update") {
+        if (proxyShouldFail) {
+          proxyShouldFail = false;
+          return Promise.reject({
+            code: "STORE_WRITE_FAILED",
+            message: "Transient proxy failure",
+            recoverable: true,
+            detailRef: "diag-1",
+          });
+        }
+        const proxy = (args as { proxy: { protocol: string; host: string; port: number } }).proxy;
+        saved = {
+          ...saved,
+          defaults: { ...saved.defaults, proxyMode: "fixedServer" },
+          proxy: {
+            ...proxy,
+            credentialState: "none",
+            summary: `${proxy.protocol}://${proxy.host}:${proxy.port}`,
+          },
+        };
+        return Promise.resolve(mutation(saved));
+      }
+      if (
+        command === "profiles_organization_update" ||
+        command === "profiles_launch_update" ||
+        command === "profiles_identity_update"
+      ) {
+        return Promise.resolve(mutation(saved, { warnings: [] }));
+      }
+      return Promise.reject(new Error(`unexpected command: ${command}`)) as ReturnType<typeof invoke>;
+    });
+
+    const onSaved = vi.fn();
+    render(<ProfileEditor profileId={null} onClose={vi.fn()} onSaved={onSaved} />);
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Banking" } });
+    fireEvent.click(screen.getByRole("tab", { name: /proxy/i }));
+    fireEvent.change(screen.getByLabelText("Proxy mode"), { target: { value: "fixedServer" } });
+    fireEvent.change(screen.getByLabelText("Host"), { target: { value: "10.0.0.9" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/transient proxy failure/i);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(PROFILE_ID));
+    expect(mockInvoke.mock.calls.filter(([command]) => command === "profiles_create")).toHaveLength(1);
+  });
 });
 
 describe("ProfileEditor, curated presets", () => {
@@ -563,5 +649,23 @@ describe("ProfileEditor, curated presets", () => {
     const commands = mockInvoke.mock.calls.map(([command]) => command);
     expect(commands.indexOf("profiles_create")).toBeLessThan(commands.indexOf("profiles_identity_update"));
     expect(commands).not.toContain("profiles_identity_apply_preset");
+  });
+});
+
+describe("useLatestAsyncGuard", () => {
+  it("accepts only the latest request and nothing after unmount", () => {
+    const { result, unmount } = renderHook(() => useLatestAsyncGuard());
+
+    const first = result.current.begin();
+    const second = result.current.begin();
+    expect(result.current.isCurrent(first)).toBe(false);
+    expect(result.current.isCurrent(second)).toBe(true);
+
+    result.current.invalidate();
+    expect(result.current.isCurrent(second)).toBe(false);
+
+    const third = result.current.begin();
+    unmount();
+    expect(result.current.isCurrent(third)).toBe(false);
   });
 });

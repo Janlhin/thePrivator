@@ -667,6 +667,85 @@ describe("ProfilesPage", () => {
     await waitFor(() => expect(screen.queryByRole("region", { name: "Bulk actions" })).not.toBeInTheDocument());
   });
 
+  it("drops hidden selections from state so they cannot come back when the filter clears", async () => {
+    respond({
+      profiles_list: () => listResult([record(ALPHA, "Alpha"), record(BETA, "Beta")]),
+      chromium_status: () => statusResult([]),
+    });
+
+    const { rerender, onOpenProfile, onNewProfile } = renderPage();
+    await screen.findByRole("row", { name: /alpha/i });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select Alpha" }));
+
+    rerender(
+      <PageHost
+        view="all"
+        folderId={null}
+        search="beta"
+        folderNames={new Map()}
+        includeTrash={false}
+        onOpenProfile={onOpenProfile}
+        onNewProfile={onNewProfile}
+      />,
+    );
+    expect(await screen.findByRole("row", { name: /beta/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select Beta" }));
+
+    rerender(
+      <PageHost
+        view="all"
+        folderId={null}
+        search=""
+        folderNames={new Map()}
+        includeTrash={false}
+        onOpenProfile={onOpenProfile}
+        onNewProfile={onNewProfile}
+      />,
+    );
+    await screen.findByRole("row", { name: /alpha/i });
+    // Only Beta is selected: Alpha was pruned from state, not merely hidden.
+    expect(screen.queryByRole("region", { name: "Bulk actions" })).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Select Alpha" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select Beta" })).toBeChecked();
+  });
+
+  it("patches organization fields against the latest sidecar record instead of stale rows", async () => {
+    let profile = record(ALPHA, "Alpha", {
+      organization: { folderId: null, tags: [], notes: "Original note", favorite: false, color: null },
+    });
+    mockInvoke.mockImplementation(async (command, args) => {
+      if (command === "profiles_list") return listResult([profile]);
+      if (command === "chromium_status") return statusResult([]);
+      if (command === "profiles_organization_update") {
+        profile = { ...profile, organization: (args as { organization: typeof profile.organization }).organization };
+        return envelope({ storeVersion: 4, profile, profiles: [profile], count: 1 });
+      }
+      throw new Error(`Unexpected ${command}`);
+    });
+
+    renderPage();
+    fireEvent.contextMenu(await screen.findByText("Alpha"));
+
+    // A change lands in the store after the rows were rendered.
+    profile = { ...profile, organization: { ...profile.organization, notes: "Edited elsewhere" } };
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Add to favorites" }));
+    await waitFor(() => expect(profile.organization.favorite).toBe(true));
+    expect(profile.organization.notes).toBe("Edited elsewhere");
+
+    fireEvent.contextMenu(screen.getByText("Alpha"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit tags…" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit tags" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Tags (comma separated)" }), {
+      target: { value: "work" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(profile.organization.tags).toEqual(["work"]));
+    expect(profile.organization.favorite).toBe(true);
+    expect(profile.organization.notes).toBe("Edited elsewhere");
+  });
+
   it("shows the trash from its own command, with restore rather than launch", async () => {
     respond({
       profiles_list: () => listResult([]),

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { SettingsPage } from "./SettingsPage";
 
@@ -188,6 +188,53 @@ describe("Diagnostics", () => {
     fireEvent.click(screen.getByRole("button", { name: "Look up" }));
 
     expect(await screen.findByText(/nothing was recorded/i)).toBeInTheDocument();
+  });
+
+  it("disables the reference input during a lookup so Enter cannot fire concurrent queries", async () => {
+    let lookups = 0;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "sidecar_health") return Promise.resolve(health()) as ReturnType<typeof invoke>;
+      if (command === "diagnostics_lookup") {
+        lookups += 1;
+        return new Promise(() => {}) as ReturnType<typeof invoke>;
+      }
+      return Promise.reject(new Error(`unexpected command: ${command}`));
+    });
+
+    render(<SettingsPage section="diagnostics" />);
+    const input = screen.getByLabelText(/diagnostic reference/i);
+    fireEvent.change(input, { target: { value: "sidecar-abc123" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(input).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Looking up…" })).toBeDisabled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(lookups).toBe(1);
+  });
+});
+
+describe("Storage", () => {
+  it("drops a measurement that arrives after switching away from the section", async () => {
+    let release: ((value: unknown) => void) | undefined;
+    mockInvoke.mockImplementation((command: string, args: unknown) => {
+      if (command === "desktop_data" && (args as { action?: string }).action === "storage.usage") {
+        return new Promise((resolve) => {
+          release = resolve;
+        }) as ReturnType<typeof invoke>;
+      }
+      return Promise.reject(new Error(`unexpected command: ${command}`)) as ReturnType<typeof invoke>;
+    });
+
+    const view = render(<SettingsPage section="storage" />);
+    view.rerender(<SettingsPage section="appearance" />);
+    expect(release).toBeTypeOf("function");
+
+    await act(async () => {
+      release?.(
+        envelope({ bytes: 1024 * 1024, incomplete: false, groups: { profiles: 1024 * 1024, vault: 0, other: 0 } }),
+      );
+    });
+    expect(screen.getByRole("radio", { name: /match the system/i })).toBeChecked();
   });
 });
 
