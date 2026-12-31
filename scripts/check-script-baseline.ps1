@@ -113,8 +113,9 @@ try {
       # A real script path looks like `dir/name.ps1`; a `\.ps1` token inside a
       # regex literal (e.g. `'\.ps1$'`) is not a launch reference.
       if ($line -notmatch '[\w/.-]+\.ps1') { continue }
-      if ($line -match 'node_modules[\\/]\.bin' -or $line -match '\$bin\b' -or $line -match '\.bin') { continue }
-      if ($line -match 'Test-Path') { continue }
+      # Narrow exemption: variable assignments holding a regex/string literal
+      # containing `.ps1`, never an invocation line.
+      if ($line -match '^\s*\$\w+\s*=\s*''[^'']*\.ps1[^'']*''\s*$') { continue }
       if ($line -notmatch '(pwsh|\$pwsh)\b.*-File\b') {
         $entryViolations.Add("${file}:$($i + 1): own .ps1 launch without pwsh -File")
       }

@@ -5,8 +5,58 @@ import { t } from "./index";
 import { ZH } from "./messages/zh";
 import { ZH_LABELS } from "./messages/zh-labels";
 
+const sourceModules: Record<string, string> = import.meta.glob("../**/*.{ts,tsx}", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+const TEST_SOURCE_PATTERN = /\.(test|spec)\.tsx?$/;
+
+/**
+ * Strings looked up through `t()` indirectly: data-module labels and English
+ * draft error messages whose consumer calls `t(error)` at render time.
+ */
+const INDIRECT_KEYS: readonly string[] = [
+  "Select",
+  "Actions",
+  "Saved proxy credential state is unsupported and was reset to no credentials.",
+  "Unsupported proxy mode; choose Direct or Fixed server.",
+  "Proxy host is required.",
+  "Proxy host cannot contain whitespace.",
+  "Proxy host must be a host name or IP address, not a URL, path, argv, or userinfo value.",
+  "Proxy port must be a whole number between 1 and 65535.",
+  "Saved proxy credentials are masked; enter replacement credentials or choose no credentials before checking or saving.",
+  "Credential fields are only valid when replacing proxy credentials.",
+  "Replacement proxy username and password are both required.",
+  "Replacement proxy credentials cannot contain control characters.",
+  "Replacement proxy credentials must be {max} characters or fewer.",
+  "Direct proxy mode cannot include proxy credentials.",
+];
+
 function placeholders(value: string): string[] {
   return [...value.matchAll(/\{(\w+)\}/g)].map((match) => match[1] ?? "").sort();
+}
+
+/** Every English string handed to `t()` (or `translate()`) from UI source. */
+function callSiteKeys(source: string): string[] {
+  const keys: string[] = [];
+  for (const match of source.matchAll(/\b(?:t|translate)\(\s*"((?:[^"\\\n]|\\.)*)"/g)) {
+    if (match[1] !== undefined) keys.push(match[1]);
+  }
+  // rowMenuHelpers.count(one, many, value) interpolates both templates.
+  for (const match of source.matchAll(/\bcount\(\s*"((?:[^"\\\n]|\\.)*)"\s*,\s*"((?:[^"\\\n]|\\.)*)"/g)) {
+    if (match[1] !== undefined) keys.push(match[1]);
+    if (match[2] !== undefined) keys.push(match[2]);
+  }
+  // Sidebar, ProfilesPage and BatchTransfer choose a templated string in a ternary.
+  const ternary =
+    /\?\s*"((?:[^"\\\n]|\\.)*\{[^{}"\\\n]+\}(?:[^"\\\n]|\\.)*)"\s*:\s*"((?:[^"\\\n]|\\.)*\{[^{}"\\\n]+\}(?:[^"\\\n]|\\.)*)"/g;
+  for (const match of source.matchAll(ternary)) {
+    if (match[1] !== undefined) keys.push(match[1]);
+    if (match[2] !== undefined) keys.push(match[2]);
+  }
+  return keys;
 }
 
 describe("the Chinese dictionary", () => {
@@ -51,6 +101,25 @@ describe("the data-driven label dictionary", () => {
   });
 });
 
+describe("translation coverage", () => {
+  it("translates every key the UI passes to t()", () => {
+    const entries = Object.entries(sourceModules).filter(
+      ([path]) => !TEST_SOURCE_PATTERN.test(path) && !path.startsWith("../i18n/messages/"),
+    );
+    const dictionary: Readonly<Record<string, string>> = { ...ZH_LABELS, ...ZH };
+    const allSource = entries.map(([, text]) => text).join("\n");
+    const keys = new Set<string>(entries.flatMap(([, text]) => callSiteKeys(text)));
+
+    for (const key of INDIRECT_KEYS) {
+      // Guards the list itself: a stale indirect key cannot hide a real gap.
+      expect(allSource, `indirect key no longer used in the UI: ${key}`).toContain(key);
+      keys.add(key);
+    }
+    expect(keys.size).toBeGreaterThan(400);
+    expect([...keys].filter((key) => dictionary[key] === undefined).sort()).toEqual([]);
+  });
+});
+
 describe("the language preference", () => {
   it("defaults to following the system, and resolves to a real language", () => {
     // jsdom reports en-US, so the resolved language is English here; what this
@@ -79,6 +148,9 @@ describe("the language preference", () => {
     writePreference("zh");
     expect(t("A string nobody translated")).toBe("A string nobody translated");
     expect(t("Remove tag {tag}", { tag: "EU" })).toBe("移除标签 EU");
+    expect(t("Replacement proxy credentials must be {max} characters or fewer.", { max: 512 })).toBe(
+      "替换代理凭据的长度不能超过 512 个字符。",
+    );
     writePreference("system");
   });
 });

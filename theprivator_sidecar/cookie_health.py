@@ -81,11 +81,9 @@ def _soonest_expiry(db_path: Path, column: str) -> Optional[str]:
     if column not in _EXPIRY_COLUMNS:
         return None
     try:
-        connection = sqlite3.connect(
-            f"file:{db_path}?mode=ro",
-            uri=True,
-            timeout=cookies.SQLITE_TIMEOUT_SECONDS,
-        )
+        # Share the percent-encoded read-only URI builder so '#' and '%' in
+        # store roots cannot disable mode=ro or redirect the connection.
+        connection = cookies._connect_cookie_db(db_path, read_only=True)
     except sqlite3.Error:
         return None
     try:

@@ -86,22 +86,33 @@ def firefox_proxy_preferences(proxy: Any) -> dict[str, Any]:
 
     protocol = normalized["protocol"]
     preferences: dict[str, Any] = {"network.proxy.type": 1}
+    credentials = normalized.get("credentials")
+    has_credentials = isinstance(credentials, Mapping)
     if protocol == "socks5":
         preferences["network.proxy.socks"] = normalized["host"]
         preferences["network.proxy.socks_port"] = normalized["port"]
+        # Firefox defaults socks_remote_dns to false, so leaving it unset leaks
+        # DNS lookups to the host's resolver instead of the SOCKS5 proxy.
+        preferences["network.proxy.socks_remote_dns"] = True
+        if has_credentials:
+            preferences["network.proxy.socks_username"] = credentials["username"]
+            preferences["network.proxy.socks_password"] = credentials["password"]
     elif protocol in ("http", "https"):
         preferences["network.proxy.http"] = normalized["host"]
         preferences["network.proxy.http_port"] = normalized["port"]
+        # Firefox's manual proxy config routes HTTPS origins through
+        # network.proxy.ssl (or share_proxy_settings), not the http entry.
+        preferences["network.proxy.ssl"] = normalized["host"]
+        preferences["network.proxy.ssl_port"] = normalized["port"]
+        if has_credentials:
+            preferences["network.proxy.http_username"] = credentials["username"]
+            preferences["network.proxy.http_password"] = credentials["password"]
+            preferences["signon.autologin.proxy"] = True
     else:
         raise SidecarError(
             code=PROXY_INVALID,
             message="Unsupported proxy protocol for Firefox.",
         )
-
-    credentials = normalized.get("credentials")
-    if isinstance(credentials, Mapping):
-        preferences["network.proxy.socks_username"] = credentials["username"]
-        preferences["network.proxy.socks_password"] = credentials["password"]
     return preferences
 
 
@@ -182,7 +193,8 @@ def write_cookies_sqlite(db_path: Union[str, Path], cookies: Sequence[CookieDTO]
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         for cookie in cookies:
-            origin = f"https://{cookie.domain}"
+            scheme = "https" if cookie.secure else "http"
+            origin = f"{scheme}://{cookie.domain}"
             expiry: Optional[float] = None
             if cookie.expires_unix is not None:
                 expiry = float(cookie.expires_unix)

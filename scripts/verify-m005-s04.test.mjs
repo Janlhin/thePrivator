@@ -193,9 +193,13 @@ function defaultPermissions(overrides = {}) {
   return (
     overrides.permissions ?? [
       "core:default",
+      "core:window:default",
+      "core:window:allow-start-dragging",
+      "core:window:allow-minimize",
+      "core:window:allow-toggle-maximize",
+      "core:window:allow-close",
       "dialog:allow-open",
       "dialog:allow-save",
-      { identifier: "shell:allow-spawn", allow: [{ name: "binaries/theprivator-sidecar", sidecar: true }] },
     ]
   );
 }
@@ -324,10 +328,16 @@ describe("verify-m005-s04 capability and config guardrails", () => {
     expect(assertM005S04Guardrails({ rootDir: root, platform: "linux" })).toMatchObject({
       tauriConfig: { linuxPackageTargets: ["deb", "rpm"] },
     });
-    // Assert that S06's capability guardrail rejects an M005 root, via its stable
-    // error code rather than its prose. Which rejection branch fires depends on
-    // S06's own allow-list, which is owned by verify-s06 and may grow; pinning the
-    // exact message or branch here couples this suite to that file's wording.
+    // Prove S06's capability guardrail is its own allowlist rather than a
+    // reused M005 check: the shipped permission set now passes on both sides,
+    // so the rejection branch must fire on capability drift alone. Assert via
+    // S06's stable error code rather than its prose; which branch fires
+    // depends on S06's own allow-list, which is owned by verify-s06.
+    writeJson(join(root, "src-tauri", "capabilities", "default.json"), {
+      identifier: "default",
+      windows: ["main"],
+      permissions: [...defaultPermissions(), "fs:default"],
+    });
     let s06Failure;
     try {
       assertS06TauriGuardrails({ rootDir: root, platform: "linux" });

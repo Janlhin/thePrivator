@@ -7,6 +7,7 @@ import base64
 import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -21,6 +22,7 @@ from typing import Any, Callable, Mapping, Optional, TextIO
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import chromium
@@ -81,6 +83,9 @@ MAX_PROFILE_LIST_LIMIT = 100
 DEFAULT_LEASE_TTL_SECONDS = 30
 MIN_LEASE_TTL_SECONDS = 1
 MAX_LEASE_TTL_SECONDS = 120
+MAX_LEASE_BODY_BYTES = 16 * 1024
+_SAFE_TOKEN_PATTERN = re.compile(r"\A[A-Za-z0-9._~-]+\Z")
+_PENDING_LEASE_ID = "<launching>"
 _PROFILE_CURSOR_PREFIX = "p_"
 _PROFILE_CURSOR_MARKER = "profiles:"
 _MAX_PROFILE_CURSOR_LENGTH = 96
@@ -259,6 +264,11 @@ class AutomationLeaseManager:
                 )
             self._cleanup_expired_locked(store_root)
             active_lease_id = self._active_by_profile.get(profile_id)
+            if active_lease_id == _PENDING_LEASE_ID:
+                raise SidecarError(
+                    code=AUTOMATION_LEASE_PROFILE_BUSY,
+                    message="An automation lease is already starting for this profile.",
+                )
             if active_lease_id is not None:
                 active_lease = self._leases.get(active_lease_id)
                 if active_lease is not None and active_lease.status == "active":
@@ -267,49 +277,79 @@ class AutomationLeaseManager:
                         message="An automation lease is already active for this profile.",
                     )
                 self._active_by_profile.pop(profile_id, None)
+            # Reserve the slot while Chromium starts, but release the registry
+            # lock across the (multi-second) launch so expiry timers and other
+            # profiles are not blocked by it.
+            self._active_by_profile[profile_id] = _PENDING_LEASE_ID
 
-            try:
-                launch_payload = self._launch_for_automation(store_root, profile_id)
-            except SidecarError as error:
-                raise _normalize_lease_launch_error(error) from error
+        try:
+            launch_payload = self._launch_for_automation(store_root, profile_id)
+        except SidecarError as error:
+            with self._lock:
+                if self._active_by_profile.get(profile_id) == _PENDING_LEASE_ID:
+                    self._active_by_profile.pop(profile_id, None)
+            raise _normalize_lease_launch_error(error) from error
+        except Exception:
+            with self._lock:
+                if self._active_by_profile.get(profile_id) == _PENDING_LEASE_ID:
+                    self._active_by_profile.pop(profile_id, None)
+            raise
 
-            try:
-                handoff_endpoint = _extract_lease_handoff_endpoint(launch_payload, profile_id)
-                runtime_payload = _lease_create_runtime_payload(profile_id, launch_payload)
-            except ValueError as exc:
-                _best_effort_stop_after_failed_handoff(store_root, profile_id)
-                raise SidecarError(
-                    code=AUTOMATION_LEASE_HANDOFF_FAILED,
-                    message="Automation lease handoff could not be prepared.",
-                ) from exc
-
-            lease_id = _make_lease_id()
-            now_epoch = time.time()
-            created_at = _iso_from_epoch(now_epoch)
-            expires_at_epoch = now_epoch + ttl_seconds
-            lease = AutomationLeaseRecord(
-                lease_id=lease_id,
-                profile_id=profile_id,
-                framework=framework,
-                status="active",
-                created_at=created_at,
-                expires_at=_iso_from_epoch(expires_at_epoch),
-                expires_at_epoch=expires_at_epoch,
-                ttl_seconds=ttl_seconds,
-            )
-            self._leases[lease_id] = lease
-            self._active_by_profile[profile_id] = lease_id
-            try:
-                self._schedule_expiry_locked(store_root, lease)
-            except Exception as exc:
-                self._leases.pop(lease_id, None)
+        failure: Optional[SidecarError] = None
+        result: Optional[tuple[AutomationLeaseRecord, JsonObject, str]] = None
+        with self._lock:
+            if self._closed or self._active_by_profile.get(profile_id) != _PENDING_LEASE_ID:
                 self._active_by_profile.pop(profile_id, None)
-                _best_effort_stop_after_failed_handoff(store_root, profile_id)
-                raise SidecarError(
+                failure = SidecarError(
                     code=AUTOMATION_LEASE_HANDOFF_FAILED,
-                    message="Automation lease expiry cleanup could not be scheduled.",
-                ) from exc
-            return lease, runtime_payload, handoff_endpoint
+                    message="Automation lease manager is closed.",
+                )
+            else:
+                try:
+                    handoff_endpoint = _extract_lease_handoff_endpoint(launch_payload, profile_id)
+                    runtime_payload = _lease_create_runtime_payload(profile_id, launch_payload)
+                except ValueError as exc:
+                    self._active_by_profile.pop(profile_id, None)
+                    failure = SidecarError(
+                        code=AUTOMATION_LEASE_HANDOFF_FAILED,
+                        message="Automation lease handoff could not be prepared.",
+                    )
+                    failure.__cause__ = exc
+                else:
+                    lease_id = _make_lease_id()
+                    now_epoch = time.time()
+                    created_at = _iso_from_epoch(now_epoch)
+                    expires_at_epoch = now_epoch + ttl_seconds
+                    lease = AutomationLeaseRecord(
+                        lease_id=lease_id,
+                        profile_id=profile_id,
+                        framework=framework,
+                        status="active",
+                        created_at=created_at,
+                        expires_at=_iso_from_epoch(expires_at_epoch),
+                        expires_at_epoch=expires_at_epoch,
+                        ttl_seconds=ttl_seconds,
+                    )
+                    self._leases[lease_id] = lease
+                    self._active_by_profile[profile_id] = lease_id
+                    try:
+                        self._schedule_expiry_locked(store_root, lease)
+                    except Exception as exc:
+                        self._leases.pop(lease_id, None)
+                        self._active_by_profile.pop(profile_id, None)
+                        failure = SidecarError(
+                            code=AUTOMATION_LEASE_HANDOFF_FAILED,
+                            message="Automation lease expiry cleanup could not be scheduled.",
+                        )
+                        failure.__cause__ = exc
+                    else:
+                        result = (lease, runtime_payload, handoff_endpoint)
+
+        if failure is not None:
+            _best_effort_stop_after_failed_handoff(store_root, profile_id)
+            raise failure
+        assert result is not None
+        return result
 
     def get(self, store_root: Path, lease_id: str) -> AutomationLeaseRecord:
         with self._lock:
@@ -460,7 +500,42 @@ class AutomationLeaseManager:
         return cleaned, runtime_payload, None
 
 
-def create_app(config: AutomationApiConfig) -> FastAPI:
+class _RequestContextASGI:
+    """Outermost ASGI wrapper so even Starlette's 500 responses carry headers.
+
+    Starlette's ``ServerErrorMiddleware`` sits outside ``BaseHTTPMiddleware``,
+    so an unhandled exception previously produced a 500 without the standard
+    request-id / version / duration headers. Wrapping the whole app at the ASGI
+    boundary makes the headers unconditional.
+    """
+
+    def __init__(self, app: FastAPI) -> None:
+        self.app = app
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.app, name)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_id = _make_request_id()
+        started = time.perf_counter()
+        state = scope.setdefault("state", {})
+        state["request_id"] = request_id
+
+        async def send_with_context(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = request_id
+                headers["X-Automation-API-Version"] = AUTOMATION_API_VERSION
+                headers["X-Response-Duration-Ms"] = str(_elapsed_ms(started))
+            await send(message)
+
+        await self.app(scope, receive, send_with_context)
+
+
+def create_app(config: AutomationApiConfig) -> _RequestContextASGI:
     """Create the versioned local automation API app."""
 
     @asynccontextmanager
@@ -472,7 +547,7 @@ def create_app(config: AutomationApiConfig) -> FastAPI:
             finally:
                 manager = getattr(lifespan_app.state, "automation_lease_manager", None)
                 if isinstance(manager, AutomationLeaseManager):
-                    manager.close(config.store_root)
+                    await asyncio.to_thread(manager.close, config.store_root)
 
     app = FastAPI(
         title="ThePrivator Automation API",
@@ -484,16 +559,6 @@ def create_app(config: AutomationApiConfig) -> FastAPI:
     )
     app.state.automation_config = config
     app.state.automation_lease_manager = AutomationLeaseManager()
-
-    @app.middleware("http")
-    async def add_request_context(request: Request, call_next):  # type: ignore[no-untyped-def]
-        request.state.request_id = _make_request_id()
-        started = time.perf_counter()
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = request.state.request_id
-        response.headers["X-Automation-API-Version"] = AUTOMATION_API_VERSION
-        response.headers["X-Response-Duration-Ms"] = str(_elapsed_ms(started))
-        return response
 
     @app.exception_handler(AutomationHttpError)
     async def automation_http_error_handler(request: Request, error: AutomationHttpError):  # type: ignore[no-untyped-def]
@@ -582,7 +647,9 @@ def create_app(config: AutomationApiConfig) -> FastAPI:
         started = time.perf_counter()
         try:
             limit, cursor_offset = _parse_profile_list_query(request)
-            records = ProfileStore(_request_config(request).store_root)._read_profiles()
+            records = await asyncio.to_thread(
+                lambda: ProfileStore(_request_config(request).store_root)._read_profiles()
+            )
             offset = _validate_profile_cursor_offset(cursor_offset, len(records))
             page = records[offset : offset + limit]
             next_offset = offset + len(page)
@@ -635,7 +702,8 @@ def create_app(config: AutomationApiConfig) -> FastAPI:
     @app.get("/v1/runtime/status")
     async def runtime_status(request: Request, _authorized: None = Depends(require_token)) -> JsonObject:
         started = time.perf_counter()
-        return _load_automation_runtime_status(
+        return await asyncio.to_thread(
+            _load_automation_runtime_status,
             request,
             method=_AUTOMATION_RUNTIME_STATUS_METHOD,
             started=started,
@@ -649,7 +717,9 @@ def create_app(config: AutomationApiConfig) -> FastAPI:
     ) -> JsonObject:
         started = time.perf_counter()
         try:
-            profile = ProfileStore(_request_config(request).store_root).get(profile_id)
+            profile = await asyncio.to_thread(
+                lambda: ProfileStore(_request_config(request).store_root).get(profile_id)
+            )
         except AutomationHttpError:
             raise
         except SidecarError as error:
@@ -674,7 +744,8 @@ def create_app(config: AutomationApiConfig) -> FastAPI:
             )
             raise AssertionError("unreachable") from exc
 
-        runtime = _load_automation_runtime_status(
+        runtime = await asyncio.to_thread(
+            _load_automation_runtime_status,
             request,
             method=_AUTOMATION_PROFILES_STATUS_METHOD,
             started=started,
@@ -698,9 +769,12 @@ def create_app(config: AutomationApiConfig) -> FastAPI:
         started = time.perf_counter()
         try:
             lease_request = await _parse_lease_create_request(request, started)
-            ProfileStore(_request_config(request).store_root).get(profile_id)
-            lease, runtime, handoff_endpoint = _request_lease_manager(request).create(
-                _request_config(request).store_root,
+            cfg = _request_config(request)
+            manager = _request_lease_manager(request)
+            await asyncio.to_thread(lambda: ProfileStore(cfg.store_root).get(profile_id))
+            lease, runtime, handoff_endpoint = await asyncio.to_thread(
+                manager.create,
+                cfg.store_root,
                 profile_id,
                 framework=lease_request["framework"],
                 ttl_seconds=lease_request["ttlSeconds"],
@@ -750,7 +824,9 @@ def create_app(config: AutomationApiConfig) -> FastAPI:
         started = time.perf_counter()
         try:
             _validate_lease_id_or_raise(lease_id)
-            lease = _request_lease_manager(request).get(_request_config(request).store_root, lease_id)
+            manager = _request_lease_manager(request)
+            cfg = _request_config(request)
+            lease = await asyncio.to_thread(manager.get, cfg.store_root, lease_id)
             content: JsonObject = {
                 "leaseApiVersion": LEASE_API_VERSION,
                 "lease": lease.as_safe_dict(),
@@ -789,7 +865,9 @@ def create_app(config: AutomationApiConfig) -> FastAPI:
         started = time.perf_counter()
         try:
             _validate_lease_id_or_raise(lease_id)
-            lease, runtime = _request_lease_manager(request).release(_request_config(request).store_root, lease_id)
+            manager = _request_lease_manager(request)
+            cfg = _request_config(request)
+            lease, runtime = await asyncio.to_thread(manager.release, cfg.store_root, lease_id)
             return {
                 "leaseApiVersion": LEASE_API_VERSION,
                 "lease": lease.as_safe_dict(),
@@ -816,7 +894,7 @@ def create_app(config: AutomationApiConfig) -> FastAPI:
             )
             raise AssertionError("unreachable") from exc
 
-    return app
+    return _RequestContextASGI(app)
 
 
 def require_token(request: Request) -> None:
@@ -1124,11 +1202,71 @@ def _proxy_host_for_summary(host: str) -> str:
     return host
 
 
+async def _read_bounded_lease_body(request: Request, started: float) -> bytes:
+    """Read the lease body with both Content-Length and streamed size limits."""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            length = int(declared, 10)
+        except ValueError:
+            _raise_lease_http_error(
+                request,
+                400,
+                INVALID_REQUEST,
+                "Automation lease request Content-Length is invalid.",
+                make_detail_ref(),
+                started,
+                method=_AUTOMATION_LEASES_CREATE_METHOD,
+            )
+            raise AssertionError("unreachable")
+        if length > MAX_LEASE_BODY_BYTES:
+            _raise_lease_http_error(
+                request,
+                413,
+                INVALID_REQUEST,
+                "Automation lease request body is too large.",
+                make_detail_ref(),
+                started,
+                method=_AUTOMATION_LEASES_CREATE_METHOD,
+            )
+            raise AssertionError("unreachable")
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_LEASE_BODY_BYTES:
+            _raise_lease_http_error(
+                request,
+                413,
+                INVALID_REQUEST,
+                "Automation lease request body is too large.",
+                make_detail_ref(),
+                started,
+                method=_AUTOMATION_LEASES_CREATE_METHOD,
+            )
+            raise AssertionError("unreachable")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _parse_lease_create_request(request: Request, started: float) -> JsonObject:
-    raw_body = await request.body()
+    raw_body = await _read_bounded_lease_body(request, started)
     if not raw_body:
         payload: Any = {}
     else:
+        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            _raise_lease_http_error(
+                request,
+                415,
+                INVALID_REQUEST,
+                "Automation lease request body must use application/json.",
+                make_detail_ref(),
+                started,
+                method=_AUTOMATION_LEASES_CREATE_METHOD,
+            )
+            raise AssertionError("unreachable")
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1755,8 +1893,10 @@ def _require_token_env(value: Optional[str]) -> str:
     token = (value or "").strip()
     if not token:
         raise _configuration_error("Automation API token is required.")
-    if len(token) > MAX_AUTHORIZATION_HEADER_LENGTH:
-        raise _configuration_error("Automation API token is invalid.")
+    # Authorization headers are split on whitespace at runtime, so a token with
+    # internal whitespace could never authenticate; fail at configuration time.
+    if len(token) > MAX_AUTHORIZATION_HEADER_LENGTH or not _SAFE_TOKEN_PATTERN.fullmatch(token):
+        raise _configuration_error("Automation API token must be a single whitespace-free base64url or hex string.")
     return token
 
 

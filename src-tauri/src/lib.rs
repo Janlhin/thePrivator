@@ -1,5 +1,5 @@
 mod automation_api;
-use tauri::{Manager, Emitter};
+use tauri::Manager;
 mod diagnostics;
 mod events;
 #[cfg(target_os = "linux")]
@@ -123,7 +123,14 @@ pub fn run() {
             let state = app.state::<sidecar::DesktopDataState>();
             if state.exit_ready.load(std::sync::atomic::Ordering::SeqCst) { return; }
             let protected = app.path().app_data_dir().map(|p| p.join("vault.json").exists()).unwrap_or(false);
-            let unlocked = state.key.try_read().map(|k| k.is_some()).unwrap_or(true);
+            // A contended write lock means an exchange is still in flight, so
+            // treat the vault as potentially unlocked rather than allowing exit
+            // without sealing. Recover poisoned locks so exit remains possible.
+            let unlocked = match state.key.try_read() {
+                Ok(guard) => guard.is_some(),
+                Err(std::sync::TryLockError::WouldBlock) => true,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().is_some(),
+            };
             if !protected || !unlocked { return; }
             match event {
                 tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::CloseRequested { api, .. }, .. } => api.prevent_close(),
@@ -140,7 +147,7 @@ pub fn run() {
                     handle.exit(0);
                 } else {
                     state.closing.store(false, std::sync::atomic::Ordering::SeqCst);
-                    let _ = handle.emit("theprivator://vault-close-failed", "The vault could not be locked. The app remains open; retry Lock in Settings.");
+                    events::notify(&handle, events::VAULT_CLOSE_FAILED, "vault.lock");
                 }
             });
         });

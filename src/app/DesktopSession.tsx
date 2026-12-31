@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   getMachineInfo,
   getPreferences,
@@ -38,15 +38,33 @@ export function DesktopSession({ children }: { children: ReactNode }) {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // Bootstrap, vault-changed and unlock can all be in flight together. Only the
+  // latest request may land, so a slow bootstrap cannot unlock the screen after
+  // the user locked it.
+  const sequenceRef = useRef(0);
+  const mountedRef = useRef(true);
   const refresh = useCallback(async () => {
+    const sequence = ++sequenceRef.current;
     try {
       const [preferences, status] = await Promise.all([getPreferences(), vaultOperation("status")]);
+      if (!mountedRef.current || sequenceRef.current !== sequence) {
+        return;
+      }
       applyTheme(preferences.theme);
       setPreferences(preferences);
       setVault(status);
     } catch (caught) {
-      setError(normalizeSidecarError(caught).message);
+      if (mountedRef.current && sequenceRef.current === sequence) {
+        setError(normalizeSidecarError(caught).message);
+      }
     }
+  }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sequenceRef.current += 1;
+    };
   }, []);
   useEffect(() => {
     // Session bootstrap: the effect loads preferences/vault state and machine
@@ -56,7 +74,9 @@ export function DesktopSession({ children }: { children: ReactNode }) {
     // oxlint-disable-next-line react/set-state-in-effect
     void refresh();
     void getMachineInfo()
-      .then(setMachine)
+      .then((info) => {
+        if (mountedRef.current) setMachine(info);
+      })
       .catch(() => {});
     const changed = () => {
       void refresh();
@@ -111,10 +131,23 @@ export function DesktopSession({ children }: { children: ReactNode }) {
             setError("");
             const value = password;
             setPassword("");
+            const sequence = ++sequenceRef.current;
             void vaultOperation("unlock", value)
-              .then(setVault)
-              .catch((caught) => setError(normalizeSidecarError(caught).message))
-              .finally(() => setBusy(false));
+              .then((status) => {
+                if (mountedRef.current && sequenceRef.current === sequence) {
+                  setVault(status);
+                }
+              })
+              .catch((caught) => {
+                if (mountedRef.current && sequenceRef.current === sequence) {
+                  setError(normalizeSidecarError(caught).message);
+                }
+              })
+              .finally(() => {
+                if (mountedRef.current && sequenceRef.current === sequence) {
+                  setBusy(false);
+                }
+              });
           }}
         >
           <label>

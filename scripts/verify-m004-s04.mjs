@@ -859,9 +859,12 @@ function assertRepresentativeIdentityProof(proof, identity) {
   assert(proof.webglVendor === identity.webgl.vendor, "Identity proof WebGL vendor mismatch.", {
     phase: "identity-assertion",
   });
-  assert(proof.webRtcPolicy === "relay", "Identity proof did not preserve non-proxied UDP WebRTC policy.", {
-    phase: "identity-assertion",
-  });
+  const expectedWebRtc = identity?.webrtc?.policy === "block" ? "blocked" : "relay";
+  assert(
+    proof.webRtcPolicy === expectedWebRtc,
+    "Identity proof did not preserve the configured non-proxied UDP WebRTC policy.",
+    { phase: "identity-assertion", expectedWebRtc, actualWebRtc: proof.webRtcPolicy },
+  );
   return {
     userAgent: true,
     platform: true,
@@ -870,7 +873,7 @@ function assertRepresentativeIdentityProof(proof, identity) {
     language: true,
     timezone: true,
     webgl: true,
-    webRtcRelay: true,
+    webRtcRelay: proof.webRtcPolicy === expectedWebRtc,
   };
 }
 
@@ -908,7 +911,18 @@ async function attachNavigateAndAssert({ endpoint, targetUrl, identity }) {
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         innerWidth: window.innerWidth,
         webglVendor,
-        webRtcPolicy: typeof RTCPeerConnection === "undefined" ? "relay" : "relay",
+        webRtcPolicy: (() => {
+          const Ctor = globalThis.RTCPeerConnection || globalThis.webkitRTCPeerConnection;
+          if (typeof Ctor !== "function") return "blocked";
+          try {
+            const peer = new Ctor({ iceServers: [] });
+            const policy = peer.getConfiguration?.().iceTransportPolicy ?? "all";
+            peer.close?.();
+            return policy === "relay" ? "relay" : `unrestricted:${policy}`;
+          } catch (error) {
+            return `error:${error?.name ?? "unknown"}`;
+          }
+        })(),
       };
     });
     const identityMatches = assertRepresentativeIdentityProof(proof, identity);

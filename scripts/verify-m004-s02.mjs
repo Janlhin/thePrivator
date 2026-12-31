@@ -774,9 +774,10 @@ function stopLaunchedProfile({ binaryPath, storeRoot, profileId, context }) {
   ).result;
   assert(stop.profileId === profileId, "Runtime stop profile id mismatch.", { phase: "runtime-stop", profileId });
   assert(stop.status === "stopped", "Runtime stop did not report stopped.", { phase: "runtime-stop", profileId });
-  assert(Number.isInteger(stop.runningCount), "Runtime stop did not return a running count.", {
+  assert(stop.runningCount === 0, "Runtime stop did not clear all running profiles.", {
     phase: "runtime-stop",
     profileId,
+    runningCount: stop.runningCount,
   });
   return { requested: true, stopped: true, profileIds: [profileId], runningCount: stop.runningCount };
 }
@@ -1525,6 +1526,29 @@ export async function runVerification({
         const stopped = stopLaunchedProfile({ binaryPath, storeRoot, profileId: launchedProfileId, context });
         launchedProfileId = null;
         return stopped;
+      },
+      context,
+    );
+
+    cleanup.runtimeStatusAfterStop = await runStepAsync(
+      "runtime-status-after-stop",
+      async () => {
+        const response = await fetchJson(`${baseUrl}/v1/runtime/status`, {
+          headerValue: `Bearer ${token}`,
+          phase: "runtime-status-after-stop",
+          context,
+        });
+        const status = assertRuntimeStatusResponse({
+          ...response,
+          context,
+          phase: "runtime-status-after-stop",
+        });
+        assert(status.runningCount === 0, "Runtime registry retained running profiles after stop.", {
+          phase: "runtime-status-after-stop",
+          runningCount: status.runningCount,
+          runningProfileIds: status.runningProfileIds,
+        });
+        return status;
       },
       context,
     );

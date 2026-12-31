@@ -822,25 +822,28 @@ export function assertM005S02CapabilityConfig({ rootDir = ROOT_DIR } = {}) {
   for (const permission of capability.permissions) {
     assertNoForbiddenCapability(permission);
     const identifier = permissionIdentifier(permission);
-    if (identifier === "shell:allow-spawn") {
-      const allow = permission?.allow;
-      const allowedSidecars = Array.isArray(allow)
-        ? allow.filter((entry) => entry?.name === SIDECAR_EXTERNAL_BIN && entry?.sidecar === true)
-        : [];
-      assert(
-        Array.isArray(allow) && allow.length === 1 && allowedSidecars.length === 1,
-        "shell:allow-spawn must allow only the packaged sidecar.",
-        { phase: "capability", identifier },
-      );
-    }
+    assert(
+      identifier !== "shell:allow-spawn",
+      "Default capability must not grant shell:allow-spawn; the sidecar IPC no longer uses it.",
+      { phase: "capability", identifier },
+    );
     permissionIds.push(identifier);
   }
-  const sortedIds = [...permissionIds].sort();
+  // Keep this list verbatim in sync with src-tauri/capabilities/default.json.
+  const expectedIds = [
+    "core:default",
+    "core:window:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "dialog:allow-open",
+    "dialog:allow-save",
+  ].sort();
   assert(
-    JSON.stringify(sortedIds) ===
-      JSON.stringify(["core:default", "dialog:allow-open", "dialog:allow-save", "shell:allow-spawn"].sort()),
-    "Default capability must contain only core, dialog open/save, and fixed sidecar spawn permissions.",
-    { phase: "capability", permissions: sortedIds },
+    JSON.stringify([...permissionIds].sort()) === JSON.stringify(expectedIds),
+    "Default capability must contain exactly the fixed core/window and dialog open/save permissions.",
+    { phase: "capability", permissions: [...permissionIds].sort() },
   );
 
   const packageJson = readJsonFile(join(rootDir, "package.json"), "package.json", { rootDir });
@@ -908,7 +911,7 @@ export function assertM005S02CapabilityConfig({ rootDir = ROOT_DIR } = {}) {
     { phase: "capability" },
   );
   return {
-    permissions: sortedIds,
+    permissions: [...permissionIds].sort(),
     dialogPlugin: "registered",
     filesystemAuthority: "absent",
     shellOpenAuthority: "absent",
@@ -1704,8 +1707,24 @@ export function runSidecarPackageSmoke({ reset = true, emitFinal = true } = {}) 
           "Imported profile did not stop through the fake Chromium lifecycle.",
           { phase: "restored-stop" },
         );
+        assert(stop.result.runningCount === 0, "Imported profile stop did not clear running count.", {
+          phase: "restored-stop",
+          runningCount: stop.result.runningCount,
+        });
+        const statusId = makeRequestId("chromium-status-imported");
+        const status = remember(
+          sidecarSuccess(statusId, "chromium.status", { storeRoot }, { context, timeoutMs: 20_000 }),
+          { requestId: statusId, method: "chromium.status", status: "ok", errorCode: null, detailRef: null },
+        );
+        assert(
+          status.result.runningCount === 0 &&
+            Array.isArray(status.result.profiles) &&
+            status.result.profiles.length === 0,
+          "Runtime registry retained running profiles after imported profile stop.",
+          { phase: "restored-stop", status: status.result },
+        );
         smoke.restoredLaunchStop = true;
-        return { launched: true, stopped: true, runningCount: stop.result.runningCount };
+        return { launched: true, stopped: true, runningCount: status.result.runningCount };
       },
       context,
     );
@@ -1757,10 +1776,16 @@ export function runFullVerification({ rootDir = ROOT_DIR } = {}) {
   resetState();
   const context = createM005S02PublicScanContext({ rootDir });
   const commands = {};
-  runCommandStep("node.focused-vitest", "npm", ["test", "--", "--run", ...FOCUSED_VITEST_FILES], 180_000, {
-    rootDir,
-    context,
-  });
+  runCommandStep(
+    "node.focused-vitest",
+    process.execPath,
+    ["node_modules/vitest/vitest.mjs", "run", ...FOCUSED_VITEST_FILES],
+    180_000,
+    {
+      rootDir,
+      context,
+    },
+  );
   commands.focusedVitest = "pass";
   runCommandStep("frontend.typecheck-build", "npm", ["run", "build"], 180_000, { rootDir, context });
   commands.frontendBuild = "pass";

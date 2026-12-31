@@ -303,7 +303,7 @@ function assert(condition, message, details) {
 }
 
 function executable(command) {
-  return process.platform === "win32" && ["npm", "cargo", "rustc"].includes(command) ? `${command}.cmd` : command;
+  return command;
 }
 
 function rememberSensitive(value) {
@@ -1335,15 +1335,20 @@ function assertSuccessfulProxyProof(caseConfig, navigation, observations) {
     navigation: "marker-present",
     proxyObservations: observations.proxy.length,
     targetObservations: observations.target.length,
-    directFallbackDetected: false,
+    directFallbackDetected: navigation.navigation?.marker !== "present" || observations.target.length === 0,
   };
 }
 
 function assertAuthFailureProof(caseConfig, navigation, observations) {
   assert(
-    navigation.ok === false || navigation.navigation?.marker !== "present",
-    "Wrong credentials unexpectedly navigated to the proof target.",
+    navigation.ok === true && navigation.navigation?.status === "failed",
+    "Wrong credentials did not produce a typed navigation failure.",
     { caseLabel: caseConfig.label, navigation },
+  );
+  assert(
+    navigation.navigation?.errorCode === "PROXY_CONNECTIVITY_FAILED",
+    "Wrong credentials did not fail with PROXY_CONNECTIVITY_FAILED.",
+    { caseLabel: caseConfig.label, errorCode: navigation.navigation?.errorCode },
   );
   assert(
     observations.proxy.some((item) => item?.status === "auth-failed"),
@@ -1356,18 +1361,24 @@ function assertAuthFailureProof(caseConfig, navigation, observations) {
   });
   return {
     caseLabel: caseConfig.label,
-    errorCode: "PROXY_CONNECTIVITY_FAILED",
+    errorCode: navigation.navigation.errorCode,
     failureClass: "auth-failed",
     proxyObservations: observations.proxy.length,
     targetObservations: observations.target.length,
+    directFallbackDetected: observations.target.length > 0 || navigation.navigation?.marker === "present",
   };
 }
 
 function assertInvalidMappingProof(caseConfig, navigation, observations) {
   assert(
-    navigation.ok === false || navigation.navigation?.marker !== "present",
-    "Invalid target mapping unexpectedly navigated to the proof target.",
+    navigation.ok === true && navigation.navigation?.status === "failed",
+    "Invalid target mapping did not produce a typed navigation failure.",
     { caseLabel: caseConfig.label, navigation },
+  );
+  assert(
+    navigation.navigation?.errorCode === "PROXY_CONNECTIVITY_FAILED",
+    "Invalid target mapping did not fail with PROXY_CONNECTIVITY_FAILED.",
+    { caseLabel: caseConfig.label, errorCode: navigation.navigation?.errorCode },
   );
   assert(
     observations.proxy.some((item) => item?.status === "target-unmapped" || item?.status === "connectivity-failed"),
@@ -1380,24 +1391,38 @@ function assertInvalidMappingProof(caseConfig, navigation, observations) {
   });
   return {
     caseLabel: caseConfig.label,
-    errorCode: "PROXY_CONNECTIVITY_FAILED",
+    errorCode: navigation.navigation.errorCode,
     failureClass: "target-unmapped",
     proxyObservations: observations.proxy.length,
     targetObservations: observations.target.length,
+    directFallbackDetected: observations.target.length > 0 || navigation.navigation?.marker === "present",
   };
 }
 
 function assertUnreachableProxyProof(caseConfig, navigation) {
   assert(
-    navigation.ok === false || navigation.navigation?.marker !== "present",
-    "Unreachable proxy unexpectedly navigated to the proof target.",
-    { caseLabel: caseConfig.label, navigation },
+    navigation.navigation?.status === "failed" &&
+      navigation.navigation?.errorCode === "PROXY_CONNECTIVITY_FAILED" &&
+      navigation.error?.code === "PROXY_CONNECTIVITY_FAILED",
+    "Unreachable proxy did not fail with the typed PROXY_CONNECTIVITY_FAILED error; collector crash or timeout cannot pass.",
+    {
+      caseLabel: caseConfig.label,
+      navigationStatus: navigation.navigation?.status,
+      navigationErrorCode: navigation.navigation?.errorCode,
+      errorCode: navigation.error?.code,
+    },
   );
+  const directFallbackDetected =
+    navigation.navigation?.marker === "present" || navigation.navigation?.status === "navigated";
+  assert(!directFallbackDetected, "Unreachable proxy unexpectedly navigated to the proof target.", {
+    caseLabel: caseConfig.label,
+    navigation,
+  });
   return {
     caseLabel: caseConfig.label,
-    errorCode: "PROXY_CONNECTIVITY_FAILED",
+    errorCode: navigation.navigation.errorCode,
     failureClass: "proxy-unreachable",
-    directFallbackDetected: false,
+    directFallbackDetected,
   };
 }
 
@@ -1563,7 +1588,12 @@ async function runFixtureBackedCase(binaryPath, preset, caseConfig) {
     if (caseConfig.expectation === "success") {
       proof = assertSuccessfulProxyProof(caseConfig, navigation, observations);
       emit({ phase: "route-observed", ...proof, status: "pass" });
-      emit({ phase: "no-direct-fallback", caseLabel: caseConfig.label, status: "pass", directFallbackDetected: false });
+      emit({
+        phase: "no-direct-fallback",
+        caseLabel: caseConfig.label,
+        status: "pass",
+        directFallbackDetected: proof.directFallbackDetected,
+      });
     } else if (caseConfig.expectation === "auth-failure") {
       proof = assertAuthFailureProof(caseConfig, navigation, observations);
       emit({ phase: "auth-failure-observed", ...proof, status: "pass" });

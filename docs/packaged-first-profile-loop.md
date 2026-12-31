@@ -15,8 +15,8 @@ The M003 packaged proxy regression preserves the earlier first-profile and ident
 - starting a deterministic local HTTP proxy fixture with verifier-owned credentials that must never appear in public evidence;
 - configuring **Fixed server** proxy mode in the packaged UI, selecting **HTTP**, entering the fixture endpoint, choosing **Replace credentials**, and typing credentials into the visible form;
 - **Check proxy** draft validation and **Save proxy** persistence with credential state shown as configured and masked;
-- a visible SOCKS-with-credentials negative proof that reports `PROXY_SOCKS_AUTH_UNSUPPORTED`, includes a safe `detailRef`, and resolves through diagnostics lookup;
-- replacing the unsupported SOCKS proxy with the supported HTTP fixture and proving the saved-proxy panel resets instead of reusing stale proof state;
+- a visible SOCKS4-with-credentials negative proof that reports `PROXY_SOCKS_AUTH_UNSUPPORTED`, includes a safe `detailRef`, and resolves through diagnostics lookup (`proxy_runtime.py` rejects only SOCKS4 credentials; SOCKS5 credentials are supported via the local relay);
+- replacing the unsupported SOCKS4 proxy with the supported HTTP fixture and proving the saved-proxy panel resets instead of reusing stale proof state;
 - **Run saved proxy proof** evidence with `routeProof`, `ipHiding`, `webRtc`, and `publicCheckers` vocabulary;
 - route proof `proved`, IP-hiding conclusion `proved` for the deterministic local fixture, WebRTC/local-IP baseline restricted by the identity policy, public checkers marked advisory-only, and `directFallbackDetected:false`;
 - Chromium launch, running-state guardrails that prevent live proxy edits, stop, packaged app restart, and saved identity plus masked proxy persistence;
@@ -29,24 +29,24 @@ Public checker pages are advisory comparison aids only. The packaged proof does 
 
 Install the normal development stack first:
 
-- Node.js 20.19 or newer.
-- npm dependencies installed with `npm install`.
-- Python 3.8 or newer with the development requirements installed, including PyInstaller.
-- Rust stable and Cargo on `PATH`.
+- Node.js `^22.18 || ^24.11 || >=26` (CI uses Node 24; see `engines.node`).
+- npm dependencies installed with `npm ci`.
+- Python 3.11 or 3.12 with the development requirements installed, including PyInstaller.
+- Rust 1.95+ and Cargo on `PATH` (`src-tauri/Cargo.toml` `rust-version`).
 - Tauri system dependencies for your OS.
 - Chromium or Google Chrome available to the app and verifier. If your browser needs custom discovery in your shell, keep that value out of public logs and issue reports.
 - `tauri-driver` on `PATH`. One common setup is `cargo install tauri-cli --features webdriver`, then ensuring Cargo’s bin directory is on `PATH`.
 - On Linux, WebKit WebDriver support available on `PATH` through `WebKitWebDriver` or your distro’s equivalent package.
 - A visible desktop session, or `xvfb-run` for headless Linux automation.
 
-The packaged proof is current-OS scoped. On Linux, the current package targets are `.deb` and `.rpm`. macOS packages, Windows packages, AppImage, signing, notarization, release upload automation, and cross-OS package certification are not part of this smoke unless future work explicitly adds and verifies those targets.
+The packaged proof is current-OS scoped. The default `bundle.targets` is `["deb", "rpm"]`; the release workflow builds `.deb`, `.rpm` and `.AppImage` on Linux (`deb,rpm,appimage`), `app,dmg` on macOS, and `msi,nsis` on Windows. Signing, notarization, release upload automation, and cross-OS package certification are not part of this smoke.
 
 ## Command sequence
 
 Run commands from the repository root.
 
 ```bash
-npm install
+npm ci
 python -m pip install -r requirements-dev.txt
 npm run sidecar:build
 npm run tauri dev
@@ -57,7 +57,7 @@ Use the dev shell only as an early sanity check. The packaged proof must open th
 Before the final packaged proof, run the source, bridge, and packaged-input gates that make a failure diagnosable:
 
 ```bash
-npm test -- --run src/App.test.tsx src/sidecar/client.test.ts scripts/verify-s06.test.mjs
+node node_modules/vitest/vitest.mjs run src/App.test.tsx src/sidecar/client.test.ts scripts/verify-s06.test.mjs
 npm run build
 npm run sidecar:build
 npm run verify:s02
@@ -68,7 +68,7 @@ npm run verify:s05
 
 Use these gates in order:
 
-- `npm run verify:s02` proves fixed-server proxy launch mapping, unsupported SOCKS credential failures, and safe sidecar proxy runtime behavior before packaging.
+- `npm run verify:s02` proves fixed-server proxy launch mapping, unsupported SOCKS4 credential failures, and safe sidecar proxy runtime behavior before packaging.
 - `npm run verify:s03` proves the visible proxy configuration UI and store-v3 proxy truth used by the packaged app.
 - `npm run verify:s04` proves deterministic proxy checking, route-proof vocabulary, diagnostics, and public-checker advisory wording.
 - `npm run verify:s05` proves built-sidecar proxy plus identity composition before the final packaged app smoke.
@@ -93,7 +93,7 @@ xvfb-run npm run verify:s06
 
 ## Artifact expectations
 
-A successful current Linux build should leave a release executable and fresh `.deb`/`.rpm` packages. The verifier checks package freshness and bundled sidecar shape before it drives the UI. Generated sidecar binaries, package outputs, and S06 smoke-data roots are build artifacts and should stay ignored by git.
+A successful current Linux build should leave a release executable and fresh `.deb`/`.rpm` packages (plus `.AppImage` when built with `--bundles deb,rpm,appimage`, as in release.yml). The verifier checks package freshness and bundled sidecar shape before it drives the UI. Generated sidecar binaries, package outputs, and S06 smoke-data roots are build artifacts and should stay ignored by git.
 
 The S06 verifier intentionally retains an isolated smoke-data root and prints a redacted reference to it in the final summary. Use that retained root only for trusted local inspection of evidence such as the packaged profile store, diagnostics JSON lines, WebDriver driver tails, and fixture observation counts. Do not edit retained artifacts, inject raw sidecar parameters, enable debug ports, copy credentials into public reports, or turn the verifier into an arbitrary public-URL runner.
 
@@ -146,7 +146,7 @@ Diagnostics are designed to be shareable after redaction review. They should inc
 | No display on Linux | Run from a visible desktop session, or install xvfb and use `xvfb-run npm run verify:s06`. |
 | Sidecar unavailable in the packaged app | Rebuild with `npm run sidecar:build`, then rerun the packaged smoke. Do not start a source sidecar manually; a passing packaged smoke must use the bundled sidecar. |
 | Proxy fixture or provider fails | For the automated smoke, rerun once to rule out a transient fixture startup failure. For manual fallback, use a controlled disposable proxy and keep its credentials out of reports. Do not replace the verifier with arbitrary public URL checks. |
-| `PROXY_SOCKS_AUTH_UNSUPPORTED` appears | This is expected during the automated negative step for SOCKS with credentials. It is a failure only if the later HTTP replacement save and **Run saved proxy proof** do not recover and prove the current saved proxy. |
+| `PROXY_SOCKS_AUTH_UNSUPPORTED` appears | This is expected during the automated negative step for SOCKS4 with credentials. It is a failure only if the later HTTP replacement save and **Run saved proxy proof** do not recover and prove the current saved proxy. |
 | Saved proxy proof is not proven | Confirm the saved proxy summary shows fixed HTTP with credentials masked, then rerun **Run saved proxy proof** once. If it still reports not-proven, use the `detailRef` diagnostics lookup and treat the result as a proxy-check or fixture/provider regression. |
 | Saved proxy proof looks stale after replacement save | The proof panel should reset after saving a replacement HTTP proxy and should use a fresh request for the next proof. If a previous SOCKS failure or old request remains visible, keep diagnostics and treat it as stale proof-state regression. |
 | Launch fails after proxy save | Confirm Chromium is installed, the profile is not already running, and the saved proxy proof succeeded without direct fallback. Use diagnostics lookup for the `detailRef` before retrying. |

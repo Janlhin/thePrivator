@@ -23,6 +23,8 @@ from .protocol import SidecarError
 MAGIC = b'TPVLT001'
 AAD = b'ThePrivator vault v1'
 ITEMS = ('profile-store', 'sync-state.json')
+RESTORE_STAGE = '.vault-restore'
+RESTORE_BACKUP = '.vault-restore-previous'
 CHUNK = 1024 * 1024
 
 
@@ -48,8 +50,14 @@ def read_config(root: Path) -> dict | None:
 
 def status(root: Path) -> dict:
     config = read_config(root)
+    # An interrupted restore leaves complete plaintext in .vault-restore even
+    # after the phase marker says sealed. Report recovery until that is gone.
     return {'enabled': config is not None, 'locked': config is not None,
-            'recoveryRequired': bool(config and config['phase'] != 'sealed')}
+            'recoveryRequired': bool(config and (
+                config['phase'] != 'sealed'
+                or (root / RESTORE_STAGE).exists()
+                or (root / RESTORE_BACKUP).exists()
+            ))}
 
 
 def derive(password: str, salt: bytes) -> bytes:
@@ -146,20 +154,32 @@ def archive_filter(member):
     return member
 
 
+def _remove_path(path: Path) -> None:
+    if path.is_symlink():
+        fail('The data folder must not be a symbolic link.')
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _remove_restore_stage(root: Path) -> None:
+    _remove_path(root / RESTORE_STAGE)
+    _remove_path(root / RESTORE_BACKUP)
+
+
 def remove_plaintext(root):
     for name in ITEMS:
-        path = root / name
-        if path.is_symlink():
-            fail('The data folder must not be a symbolic link.')
-        if path.is_dir():
-            shutil.rmtree(path)
-        else:
-            path.unlink(missing_ok=True)
+        _remove_path(root / name)
+    _remove_restore_stage(root)
     sync_directory(root)
 
 
 def seal(root: Path, config: dict, key: bytes):
     stop_writers(root)
+    # Clean any plaintext left by an interrupted restore before sealing, but do
+    # not touch the active plaintext until the new snapshot is committed.
+    _remove_restore_stage(root)
     if config['phase'] in ('sealed', 'sealing'):
         # A prior seal committed successfully but plaintext cleanup was interrupted.
         # Never replace that complete snapshot with the remaining partial files.
@@ -197,11 +217,40 @@ def seal(root: Path, config: dict, key: bytes):
         temporary.unlink(missing_ok=True)
 
 
+def _merge_restore_backup(root: Path, backup: Path) -> None:
+    # After a restore whose rollback failed, the backup is the only remaining
+    # plaintext. A retry must fold it back into the data folder instead of
+    # deleting it, or a second failed restore would destroy that copy for good.
+    for name in ITEMS:
+        source = backup / name
+        if not source.exists() and not source.is_symlink():
+            continue
+        target = root / name
+        if target.exists() or target.is_symlink():
+            # Only outside interference can leave copies in both places; keep
+            # the backup untouched and let the recovery flow intervene.
+            fail('Residual vault data is still in the restore backup and cannot be merged automatically. Run the recovery flow before unlocking.', 'VAULT_RECOVERY_REQUIRED')
+        try:
+            os.replace(source, target)
+        except OSError:
+            fail('The restore backup could not be merged back into the data folder. Run the recovery flow before unlocking.', 'VAULT_RECOVERY_REQUIRED')
+    # Every backed-up item now lives in the data folder; removing the backup
+    # cannot destroy the user's only copy.
+    shutil.rmtree(backup)
+
+
 def restore(root: Path, config: dict, key: bytes):
     if config['phase'] == 'active':
         # This is the latest data after an interrupted unlocked session.
         return
-    stage = root / '.vault-restore'
+    stage = root / RESTORE_STAGE
+    backup = root / RESTORE_BACKUP
+    # Merge any leftover backup from a previous failed restore back into the
+    # data folder first, so this restore never starts by deleting plaintext.
+    if backup.exists():
+        _merge_restore_backup(root, backup)
+    moved: list[str] = []
+    rollback_failed = False
     try:
         with (root / 'vault.bin').open('rb') as source:
             # Authenticate the entire snapshot BEFORE writing any plaintext.
@@ -233,15 +282,43 @@ def restore(root: Path, config: dict, key: bytes):
         # File fsync alone does not preserve their names after a power loss.
         for directory, _, _ in os.walk(stage, topdown=False):
             sync_directory(Path(directory))
-        remove_plaintext(root)
+        # Any leftover backup was already merged back above, so the plaintext
+        # that exists now is what this restore must carry through the commit.
+        for name in ITEMS:
+            target = root / name
+            if target.exists() or target.is_symlink():
+                backup.mkdir(mode=0o700, exist_ok=True)
+                os.replace(target, backup / name)
+                moved.append(name)
         for name in ITEMS:
             if (stage / name).exists():
                 os.replace(stage / name, root / name)
         sync_directory(root)
         atomic_json(root / 'vault.json', {**config, 'phase': 'active'})
+    except OSError:
+        for name in reversed(moved):
+            target = root / name
+            try:
+                if target.exists() or target.is_symlink():
+                    _remove_path(target)
+                os.replace(backup / name, target)
+            except (OSError, SidecarError):
+                # A failed rollback must never destroy the user's only remaining
+                # copy: it stays in the backup until recovery succeeds.
+                rollback_failed = True
+        raise
     finally:
-        if stage.exists():
-            shutil.rmtree(stage)
+        if not rollback_failed:
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+        # With a failed rollback the backup is the only remaining plaintext.
+        # Keep it: its presence is exactly what makes status() report
+        # recoveryRequired, so the recovery flow can still find the data, and
+        # a retried restore merges it back at the entry instead of deleting it.
+        # Deleting the stage too would destroy decrypted copies that were
+        # never committed, so both directories stay until recovery cleans them.
 
 
 def _command(root: Path, action: str, params: dict) -> dict:
@@ -271,7 +348,13 @@ def _command(root: Path, action: str, params: dict) -> dict:
         elif action == 'lock':
             if not config:
                 return status(root)
-            key = base64.b64decode(params.get('sessionKey', ''), validate=True)
+            raw_key = params.get('sessionKey')
+            if not isinstance(raw_key, str):
+                fail('Unlock the vault before locking it.', 'VAULT_LOCKED')
+            try:
+                key = base64.b64decode(raw_key, validate=True)
+            except ValueError:
+                fail('Unlock the vault before locking it.', 'VAULT_LOCKED')
             if len(key) != 32:
                 fail('Unlock the vault before locking it.', 'VAULT_LOCKED')
             seal(root, config, key)

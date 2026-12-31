@@ -573,15 +573,22 @@ export function assertM005S03ReadmeDocs({ rootDir = ROOT_DIR } = {}) {
 }
 
 function packageTempDirs() {
+  let entries;
   try {
-    return new Set(
-      readdirSync(tmpdir(), { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && entry.name.startsWith(PACKAGE_TEMP_PREFIX))
-        .map((entry) => join(tmpdir(), entry.name)),
-    );
-  } catch {
-    return new Set();
+    entries = readdirSync(tmpdir(), { withFileTypes: true });
+  } catch (error) {
+    // An unreadable temp directory must fail verification rather than appear
+    // as "no retained staging directories".
+    assert(false, "Profile package temporary directory could not be inspected.", {
+      phase: "temp-cleanup",
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
+  return new Set(
+    entries
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith(PACKAGE_TEMP_PREFIX))
+      .map((entry) => join(tmpdir(), entry.name)),
+  );
 }
 
 function assertNoNewPackageTempDirs(before) {
@@ -651,10 +658,21 @@ print(json.dumps({"cases": cases}))
     context,
     "unsafe-package-fixtures",
   );
+  const expectedCaseIds = [
+    "invalid_non_zip",
+    "unsupported_version",
+    "checksum_mismatch",
+    "too_large",
+    "unsafe_manifest",
+    "extra_member",
+    "payload_failed",
+    "read_failed",
+  ];
+  const caseIds = Array.isArray(result.cases) ? result.cases.map((item) => item?.caseId) : [];
   assert(
-    Array.isArray(result.cases) && result.cases.length >= 6,
-    "Unsafe package fixture generation returned no cases.",
-    { phase: "fixture", caseCount: Array.isArray(result.cases) ? result.cases.length : 0 },
+    caseIds.length === expectedCaseIds.length && expectedCaseIds.every((id) => caseIds.includes(id)),
+    "Unsafe package fixture generation did not produce the expected negative cases.",
+    { phase: "fixture", caseIds },
   );
   return result.cases.map((item) => ({ ...item, sourcePath: join(fixtureRoot, item.fileName) }));
 }
@@ -1167,10 +1185,16 @@ export function runFullVerification({ rootDir = ROOT_DIR } = {}) {
     { rootDir, context },
   );
   commands.rustPackageCommandTests = "pass";
-  runCommandStep("node.focused-vitest", "npm", ["test", "--", "--run", ...FOCUSED_VITEST_FILES], 180_000, {
-    rootDir,
-    context,
-  });
+  runCommandStep(
+    "node.focused-vitest",
+    process.execPath,
+    ["node_modules/vitest/vitest.mjs", "run", ...FOCUSED_VITEST_FILES],
+    180_000,
+    {
+      rootDir,
+      context,
+    },
+  );
   commands.focusedVitest = "pass";
   runCommandStep("frontend.typecheck-build", "npm", ["run", "build"], 180_000, { rootDir, context });
   commands.frontendBuild = "pass";

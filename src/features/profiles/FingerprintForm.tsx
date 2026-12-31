@@ -22,6 +22,8 @@ interface FingerprintFormProps {
   presets?: readonly ProfileIdentity[] | undefined;
   /** Browser engine this profile runs under; absent reads back as Chromium. */
   engine?: EngineId | undefined;
+  /** A curated preset request is in flight; preset selection is disabled until it lands. */
+  applyingPreset?: boolean | undefined;
   onChange: (draft: IdentityDraftState) => void;
   onApplyPreset?: (presetId: string) => void;
 }
@@ -34,7 +36,7 @@ interface FingerprintFormProps {
  * edits in six places, and forgetting any of them shipped a surface the user
  * could not see or set.
  */
-export function FingerprintForm({ draft, warnings, presets, engine, onChange }: FingerprintFormProps) {
+export function FingerprintForm({ draft, warnings, presets, engine, applyingPreset, onChange }: FingerprintFormProps) {
   const controls = getIdentitySurfaceControls(draft.identity);
   const fingerprintDisabled = !fingerprintChannelAvailable(engine);
   const labelId = useId();
@@ -59,7 +61,12 @@ export function FingerprintForm({ draft, warnings, presets, engine, onChange }: 
         </p>
       ) : null}
 
-      <IdentityPresetPicker draft={draft} presets={presets ?? []} disabled={fingerprintDisabled} onChange={onChange} />
+      <IdentityPresetPicker
+        draft={draft}
+        presets={presets ?? []}
+        disabled={fingerprintDisabled || applyingPreset === true}
+        onChange={onChange}
+      />
 
       <div className={styles.labelRow}>
         <label htmlFor={labelId}>{t("Identity label")}</label>

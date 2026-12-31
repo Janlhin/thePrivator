@@ -1,5 +1,39 @@
 # thePrivator v3.0 - Advanced Fingerprint Protection
 
+> **Historical design document (3.0.0, branch `3.0`).** Everything below describes
+> the retired v3.0 architecture (`theprivator/core|gui|extension/`, 15 presets,
+> Disabled/Simple modes, `profiles.json`, fixed `--remote-debugging-port=9222`,
+> background worker STUN/TURN blocking) and is **not** the current implementation.
+> For the shipped 3.3.0 behavior, read the section "Current implementation (3.3.0)"
+> below and the source modules it points to.
+
+## Current implementation (3.3.0)
+
+The current fingerprint engine lives in `theprivator_sidecar/identity*.py`
+(`identity.py`, `identity_extension.py`, `identity_runtime.py`,
+`identity_session.py`, `identity_proof.py`, `identity_audit.py`) with the UI in
+`src/features/` and the Rust bridge in `src-tauri/`.
+
+- **11 identity surfaces** (`SUPPORTED_MODES_BY_SURFACE` in `identity.py`):
+  `browser`, `navigator`, `screen`, `locale`, `canvas`, `audio`, `webgl`,
+  `webrtc`, `geolocation`, `mediaDevices`, `ports`, each with `real`,
+  `masked`, `custom`, or `noise` modes as declared by that map.
+- **4 curated presets** (`CURATED_PRESETS`): `windows-10-chrome-120`,
+  `windows-11-chrome-121`, `macos-ventura-chrome-120`,
+  `ubuntu-linux-chrome-120`.
+- **Profile storage**: v4+ store under `profile-store/` (not `profiles.json`),
+  with identity applied as a structured `identity` object rather than a
+  `FingerprintConfig` dataclass.
+- **Dynamic DevTools port**: allocated per launch (not fixed `9222`), with
+  `THEPRIVATOR_CHROMIUM_PATH` for browser discovery.
+- **WebRTC**: enforced in the injected content script via
+  `iceTransportPolicy: 'relay'` (`disableNonProxiedUdp`) or by blocking
+  `RTCPeerConnection` (`block`); there is no MV3 background worker blocking
+  STUN/TURN.
+- **Extension**: generated per-profile content-script bundle loaded with
+  `--load-extension` (Chrome 159 may reject it; that failure is surfaced, not
+  silently downgraded to a half-identity).
+
 ## Overview
 Version 3.0 adds comprehensive browser fingerprinting protection comparable to commercial tools like Octobrowser, while remaining free and open-source.
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 
 import { pickFile, pickSaveTarget } from "../../dialogs";
-import { useT } from "../../i18n";
+import { t, useT } from "../../i18n";
 import type { ProfileView } from "../../app/routes";
 import {
   bulkLaunchChromiumProfiles,
@@ -11,13 +11,14 @@ import {
   exportProfileCookies,
   replaceProfileCookies,
   launchChromiumProfile,
+  listProfiles,
   normalizeSidecarError,
   purgeProfile,
   restoreProfile,
   stopChromiumProfile,
   updateProfileOrganization,
 } from "../../sidecar/client";
-import type { SidecarClientError } from "../../sidecar/types";
+import type { ProfileOrganizationDraft, SidecarClientError } from "../../sidecar/types";
 import { usePreferences } from "../../app/DesktopSession";
 import { BatchTransfer } from "./BatchTransfer";
 import { CookieBotDialog } from "./CookieBotDialog";
@@ -108,6 +109,21 @@ function busyReducer(state: ReadonlySet<string>, action: BusyAction): ReadonlySe
   return next;
 }
 
+/**
+ * Update only the requested organization fields against the sidecar's current
+ * record, not against a `rows` snapshot captured at render time. The sidecar
+ * stores the whole draft, so a stale snapshot would erase concurrent edits to
+ * other fields (favourite vs. tags, for example).
+ */
+async function patchOrganization(id: string, patch: Partial<ProfileOrganizationDraft>): Promise<void> {
+  const snapshot = await listProfiles();
+  const current = snapshot.profiles.find((profile) => profile.id === id);
+  if (current === undefined) {
+    throw new Error(t("That profile no longer exists."));
+  }
+  await updateProfileOrganization(id, { ...current.organization, ...patch });
+}
+
 export function ProfilesPage({
   view,
   folderId,
@@ -171,7 +187,10 @@ export function ProfilesPage({
   // rows during render instead of writing the pruned set back in an effect.
   const selection = useMemo(() => {
     const pruned = pruneSelection(rawSelection.ids, shown);
-    return pruned.size === rawSelection.ids.size ? rawSelection : { ids: pruned, anchorId: rawSelection.anchorId };
+    const anchorId = rawSelection.anchorId !== null && pruned.has(rawSelection.anchorId) ? rawSelection.anchorId : null;
+    return pruned.size === rawSelection.ids.size && anchorId === rawSelection.anchorId
+      ? rawSelection
+      : { ids: pruned, anchorId };
   }, [rawSelection, shown]);
 
   const runFor = useCallback(
@@ -190,7 +209,7 @@ export function ProfilesPage({
       } finally {
         ids.forEach((id) => activeIds.current.delete(id));
         dispatchBusy({ type: "finish", ids });
-        refresh();
+        await refresh();
       }
     },
     [refresh],
@@ -199,7 +218,14 @@ export function ProfilesPage({
   const onLaunch = useCallback((id: string) => void runFor([id], () => launchChromiumProfile(id)), [runFor]);
   const onStop = useCallback((id: string) => void runFor([id], () => stopChromiumProfile(id)), [runFor]);
   const onSelect = useCallback(
-    (intent: SelectionIntent) => setRawSelection((current) => applySelection(current, intent, shown)),
+    (intent: SelectionIntent) =>
+      setRawSelection((current) => {
+        // Prune before applying the intent, so ids hidden by a filter are
+        // actually dropped from state and cannot return when the filter clears.
+        const ids = pruneSelection(current.ids, shown);
+        const anchorId = current.anchorId !== null && ids.has(current.anchorId) ? current.anchorId : null;
+        return applySelection({ ids, anchorId }, intent, shown);
+      }),
     [shown],
   );
   const onSort = useCallback((key: ColumnKey) => setSort((current) => nextSort(current, key)), []);
@@ -230,9 +256,7 @@ export function ProfilesPage({
         case "unfavorite":
           return runFor(ids, async () => {
             for (const id of ids) {
-              const profile = rows.find((row) => row.profile.id === id)?.profile;
-              if (!profile) throw new Error("That profile no longer exists.");
-              await updateProfileOrganization(id, { ...profile.organization, favorite: action === "favorite" });
+              await patchOrganization(id, { favorite: action === "favorite" });
             }
           });
         case "check-proxy":
@@ -309,7 +333,7 @@ export function ProfilesPage({
           return Promise.resolve();
       }
     },
-    [onCheckProxy, onOpenProfile, runFor, rows, t],
+    [onCheckProxy, onOpenProfile, runFor, t],
   );
 
   const describeConfirmation = useCallback(
@@ -562,12 +586,7 @@ export function ProfilesPage({
                     ),
                   );
                 for (const id of edit.ids) {
-                  const profile = rows.find((row) => row.profile.id === id)?.profile;
-                  if (!profile) throw new Error(t("That profile no longer exists."));
-                  await updateProfileOrganization(id, {
-                    ...profile.organization,
-                    ...(edit.kind === "tags" ? { tags } : { folderId }),
-                  });
+                  await patchOrganization(id, edit.kind === "tags" ? { tags } : { folderId });
                 }
                 setOrganizationEdit(null);
               });

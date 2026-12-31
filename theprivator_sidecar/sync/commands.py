@@ -14,21 +14,24 @@ check. Two rules shape the shapes below:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 from ..profiles import ProfileStore
 from ..protocol import INVALID_REQUEST, JsonObject, SidecarError
 from .apply import ApplyOutcome, apply_pull, build_push_payload, refuse_if_running
 from .engine import (
     SYNC_NOT_CONFIGURED,
+    SYNC_REMOTE_UNAVAILABLE,
     SyncEngine,
+    _local_revisions,
     open_engine,
     plans_as_list,
     summarize,
 )
 from .folder_store import FolderRemoteStore
-from .merge import ConflictResolution, SyncAction, plan_resolution
+from .merge import ConflictResolution, ProfileSides, SyncAction, decide, plan_resolution
 from .state import (
     SyncState,
     normalize_device_label,
@@ -40,6 +43,7 @@ from .state import (
 SYNC_ROOT_REFUSED = "SYNC_ROOT_REFUSED"
 SYNC_CONFLICT_UNRESOLVED = "SYNC_CONFLICT_UNRESOLVED"
 SYNC_LOCK_STALE = "SYNC_LOCK_STALE"
+SYNC_LOCK_HELD = "SYNC_LOCK_HELD"
 
 
 def status(store_root: str) -> JsonObject:
@@ -123,38 +127,57 @@ def run(store_root: str) -> JsonObject:
     store = ProfileStore(store_root)
     device_id = state.device_id or store.device_id
 
+    health = FolderRemoteStore(state.sync_root).health()  # type: ignore[arg-type]
+    if not health.reachable or not health.writable:
+        raise SidecarError(code=SYNC_REMOTE_UNAVAILABLE, message=health.detail)
+
     applied: list[JsonObject] = []
     conflicts: list[JsonObject] = []
     failures: list[JsonObject] = []
 
+    # One metadata snapshot for the whole run: re-reading inside plan() would
+    # make a concurrent remote change produce decisions about a different
+    # folder state than the _perform() calls below.
     remote = engine.read_remote_metadata()
-    for entry in engine.plan():
+    for entry in engine.plan(remote_metadata=remote):
         if entry.action is SyncAction.CONFLICT:
             conflicts.append(entry.as_dict())
             continue
         try:
-            applied.append(
-                _perform(
-                    engine,
-                    store,
-                    store_root,
-                    entry,
-                    remote=remote,
-                    device_id=device_id,
-                    device_label=state.device_label,
+            with _profile_lock(
+                engine,
+                entry.profile_id,
+                device_id=device_id,
+                device_label=state.device_label,
+            ):
+                applied.append(
+                    _perform(
+                        engine,
+                        store,
+                        store_root,
+                        entry,
+                        remote=remote,
+                        device_id=device_id,
+                        device_label=state.device_label,
+                    )
                 )
-            )
         except SidecarError as error:
             # One profile failing must not stop the other nine. The code travels
             # so the UI can say which ones need attention.
             failures.append({"profileId": entry.profile_id, "name": entry.name, "code": error.code})
 
     final_state = engine.finish(store_root)
+    final_health = FolderRemoteStore(state.sync_root).health()  # type: ignore[arg-type]
     return {
         "applied": applied,
         "conflicts": conflicts,
         "failures": failures,
-        "status": {**state_as_public_dict(final_state), "reachable": True, "writable": True, "detail": "ok"},
+        "status": {
+            **state_as_public_dict(final_state),
+            "reachable": final_health.reachable,
+            "writable": final_health.writable,
+            "detail": final_health.detail,
+        },
     }
 
 
@@ -174,36 +197,50 @@ def resolve(store_root: str, params: Mapping[str, Any]) -> JsonObject:
     store = ProfileStore(store_root)
     device_id = state.device_id or store.device_id
     steps = plan_resolution(resolution)
-    remote = engine.read_remote_metadata().get(profile_id)
 
-    if steps.push_local:
-        outcome = _push(engine, store, store_root, profile_id, device_id=device_id, expected=remote)
-    else:
-        if remote is None or remote.payload_key is None:
-            raise SidecarError(
-                code=SYNC_CONFLICT_UNRESOLVED,
-                message="The other device has not uploaded this profile's data yet.",
+    with _profile_lock(
+        engine,
+        profile_id,
+        device_id=device_id,
+        device_label=state.device_label,
+    ):
+        remote = engine.read_remote_metadata().get(profile_id)
+
+        if steps.push_local:
+            outcome = _push(engine, store, store_root, profile_id, device_id=device_id, expected=remote)
+        else:
+            if remote is None or remote.payload_key is None:
+                raise SidecarError(
+                    code=SYNC_CONFLICT_UNRESOLVED,
+                    message="The other device has not uploaded this profile's data yet.",
+                )
+            payload = engine.fetch_payload(remote.payload_key, expected_profile_id=profile_id)
+            if payload is None:
+                raise SidecarError(
+                    code=SYNC_CONFLICT_UNRESOLVED,
+                    message="The other device's copy of this profile has not arrived yet.",
+                )
+            result = apply_pull(
+                store_root,
+                payload,
+                keep_local_copy=steps.keep_local_copy,
+                as_new_profile=steps.duplicate_as_new_profile,
+                expected_profile_id=profile_id,
+                trashed=remote.trashed,
+                deleted_at=remote.updated_at,
+                updated_at=remote.updated_at,
             )
-        payload = engine.fetch_payload(remote.payload_key)
-        if payload is None:
-            raise SidecarError(
-                code=SYNC_CONFLICT_UNRESOLVED,
-                message="The other device's copy of this profile has not arrived yet.",
-            )
-        result = apply_pull(
-            store_root,
-            payload,
-            keep_local_copy=steps.keep_local_copy,
-            as_new_profile=steps.duplicate_as_new_profile,
-        )
-        if not steps.duplicate_as_new_profile:
+            # keepBoth leaves this device's original profile in place as well.
+            # Advancing its base to the agreed remote revision clears the
+            # original conflict; the next sync.run pushes the local copy as a
+            # second profile instead of re-reporting the same conflict forever.
             engine.record_exchange(
                 profile_id=profile_id,
                 revision=remote.revision,
                 etag=remote.etag,
                 payload_key_value=remote.payload_key,
             )
-        outcome = result.as_dict()
+            outcome = result.as_dict()
 
     engine.finish(store_root)
     return {"resolved": outcome, "resolution": resolution.value}
@@ -245,26 +282,81 @@ def prepare(store_root: str, params: Mapping[str, Any]) -> JsonObject:
     engine, state = open_engine(store_root)
     refuse_if_running(store_root, profile_id)
 
+    store = ProfileStore(store_root)
+    local_entry = _local_revisions(store).get(profile_id)
     remote = engine.read_remote_metadata().get(profile_id)
     if remote is None or remote.payload_key is None:
         return {"prepared": False, "reason": "This profile has nothing waiting on the other devices."}
 
-    payload = engine.fetch_payload(remote.payload_key)
-    if payload is None:
-        return {"prepared": False, "reason": "The data has not finished arriving yet."}
-
-    outcome = apply_pull(store_root, payload, keep_local_copy=True)
-    engine.record_exchange(
-        profile_id=profile_id,
-        revision=remote.revision,
-        etag=remote.etag,
-        payload_key_value=remote.payload_key,
+    base = state.for_profile(profile_id)
+    decision = decide(
+        ProfileSides(
+            local_revision=None if local_entry is None else local_entry["revision"],
+            remote_revision=remote.revision,
+            base_revision=None if base is None else base.base_revision,
+            local_trashed=bool(local_entry and local_entry["trashed"]),
+            remote_trashed=remote.trashed,
+        )
     )
+    if decision.action is SyncAction.NOTHING:
+        return {"prepared": False, "reason": "This profile is already up to date."}
+    if decision.action is not SyncAction.PULL:
+        # Pulling over a locally changed or diverged profile and advancing base
+        # would silently discard unsynced local work.
+        raise SidecarError(code=SYNC_CONFLICT_UNRESOLVED, message=decision.reason)
+
+    with _profile_lock(
+        engine,
+        profile_id,
+        device_id=state.device_id or ProfileStore(store_root).device_id,
+        device_label=state.device_label,
+    ):
+        payload = engine.fetch_payload(remote.payload_key, expected_profile_id=profile_id)
+        if payload is None:
+            return {"prepared": False, "reason": "The data has not finished arriving yet."}
+
+        outcome = apply_pull(
+            store_root,
+            payload,
+            keep_local_copy=True,
+            expected_profile_id=profile_id,
+            trashed=remote.trashed,
+            deleted_at=remote.updated_at,
+            updated_at=remote.updated_at,
+        )
+        engine.record_exchange(
+            profile_id=profile_id,
+            revision=remote.revision,
+            etag=remote.etag,
+            payload_key_value=remote.payload_key,
+        )
     engine.finish(store_root)
     return {"prepared": True, **outcome.as_dict()}
 
 
 # -- internals -------------------------------------------------------------
+
+
+@contextmanager
+def _profile_lock(
+    engine: SyncEngine,
+    profile_id: str,
+    *,
+    device_id: str,
+    device_label: str,
+) -> Iterator[None]:
+    """Hold this device's advisory sync lock for one profile's write."""
+    if not engine.acquire(profile_id, device_id=device_id, device_label=device_label):
+        holder = engine.holder(profile_id)
+        label = holder.device_label if holder is not None else "Another device"
+        raise SidecarError(
+            code=SYNC_LOCK_HELD,
+            message=f'"{label}" is syncing this profile. Confirm that device label in sync.lock.forceRelease if it is gone.',
+        )
+    try:
+        yield
+    finally:
+        engine.release(profile_id, device_id=device_id)
 
 
 def _perform(
@@ -289,13 +381,21 @@ def _perform(
                 code=SYNC_CONFLICT_UNRESOLVED,
                 message="The other device has not uploaded this profile's data yet.",
             )
-        payload = engine.fetch_payload(known.payload_key)
+        payload = engine.fetch_payload(known.payload_key, expected_profile_id=entry.profile_id)
         if payload is None:
             raise SidecarError(
                 code=SYNC_CONFLICT_UNRESOLVED,
                 message="The other device's copy has not arrived yet.",
             )
-        result: ApplyOutcome = apply_pull(store_root, payload, keep_local_copy=True)
+        result: ApplyOutcome = apply_pull(
+            store_root,
+            payload,
+            keep_local_copy=True,
+            expected_profile_id=entry.profile_id,
+            trashed=known.trashed,
+            deleted_at=known.updated_at,
+            updated_at=known.updated_at,
+        )
         engine.record_exchange(
             profile_id=entry.profile_id,
             revision=known.revision,
@@ -346,7 +446,17 @@ def _push(
         etag=meta.etag,
         payload_key_value=meta.payload_key,
     )
-    engine.prune_payloads(profile_id, keep_key=meta.payload_key)
+    referenced = {
+        entry.payload_key
+        for entry in engine.read_remote_metadata().values()
+        if entry.payload_key
+    }
+    referenced.update(
+        state.payload_key
+        for state in engine.state.profiles.values()
+        if state.payload_key
+    )
+    engine.prune_payloads(profile_id, keep_key=meta.payload_key, referenced_keys=referenced)
     return {"profileId": profile_id, "name": record.name, "action": "uploaded", "keptCopyAs": None}
 
 

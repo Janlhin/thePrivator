@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import type { EditorSection } from "../../app/routes";
 import { t } from "../../i18n";
@@ -60,6 +60,39 @@ function sameJson(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+/**
+ * Only the newest async request may write state, and nothing may write after
+ * unmount. Used by `applyPreset` so a slow response to an earlier click cannot
+ * overwrite a later preset or a different profile's draft.
+ */
+export function useLatestAsyncGuard() {
+  const sequenceRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sequenceRef.current += 1;
+    };
+  }, []);
+
+  return {
+    begin: useCallback(() => ++sequenceRef.current, []),
+    isCurrent: useCallback((sequence: number) => mountedRef.current && sequenceRef.current === sequence, []),
+    invalidate: useCallback(() => {
+      sequenceRef.current += 1;
+    }, []),
+  };
+}
+
+function parseLines(value: string): string[] {
+  return value
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
 function draftFrom(profile: ProfileRecord | null): EditorDraft {
   return {
     name: profile?.name ?? "",
@@ -114,8 +147,14 @@ export function ProfileEditor({ profileId, running: runningProp, onClose, onSave
   // Loaded when the fingerprint tab is first opened rather than on mount: most
   // visits to this editor never touch it, and the list costs a round trip.
   const [presets, setPresets] = useState<ProfileIdentity[] | null>(null);
+  const [applyingPresetSequence, setApplyingPresetSequence] = useState<number | null>(null);
+  const { begin, isCurrent, invalidate } = useLatestAsyncGuard();
+  // Derived from the latest-async guard: invalidate() on a route change makes
+  // any in-flight preset apply stale, so no effect-driven reset is needed.
+  const applyingPreset = applyingPresetSequence !== null && isCurrent(applyingPresetSequence);
 
   useEffect(() => {
+    invalidate();
     if (profileId === null) {
       // Route-param-driven loader: going to the create flow resets the editor to
       // its fresh defaults here, and the same effect owns cancelling the in-flight
@@ -153,7 +192,7 @@ export function ProfileEditor({ profileId, running: runningProp, onClose, onSave
     return () => {
       cancelled = true;
     };
-  }, [profileId]);
+  }, [profileId, invalidate]);
 
   useEffect(() => {
     if (profileId === null || runningProp !== undefined) {
@@ -202,22 +241,33 @@ export function ProfileEditor({ profileId, running: runningProp, onClose, onSave
 
   const applyPreset = useCallback(
     (presetId: string) => {
-      if (profile === null) {
+      if (profile === null || applyingPreset) {
         return;
       }
+      const sequence = begin();
+      setApplyingPresetSequence(sequence);
+      setError(null);
       void (async () => {
         try {
           const applied = await applyProfileIdentityPreset(profile.id, presetId);
+          if (!isCurrent(sequence)) {
+            return;
+          }
           setProfile(applied.profile);
           setDraft((current) => ({ ...current, identity: createIdentityDraftState(applied.profile) }));
           setWarnings(applied.warnings);
-          setError(null);
         } catch (caught) {
-          setError(normalizeSidecarError(caught).message);
+          if (isCurrent(sequence)) {
+            setError(normalizeSidecarError(caught).message);
+          }
+        } finally {
+          if (isCurrent(sequence)) {
+            setApplyingPresetSequence(null);
+          }
         }
       })();
     },
-    [profile],
+    [applyingPreset, begin, isCurrent, profile],
   );
 
   const sectionErrorCount = useMemo(
@@ -283,10 +333,14 @@ export function ProfileEditor({ profileId, running: runningProp, onClose, onSave
       let id = profile?.id ?? null;
       if (id === null) {
         const created = await createProfile(trimmed);
-        id = created.profile?.id ?? null;
-        if (id === null) {
+        const createdProfile = created.profile;
+        if (createdProfile === undefined) {
           throw new Error(t("The sidecar created a profile without returning it."));
         }
+        id = createdProfile.id;
+        // Backfill immediately: if a later section write fails, retrying must
+        // update this profile rather than creating a second one with the same name.
+        setProfile(createdProfile);
       } else if (changed.name) {
         await updateProfile(id, trimmed);
       }
@@ -379,6 +433,7 @@ export function ProfileEditor({ profileId, running: runningProp, onClose, onSave
             warnings={warnings}
             presets={presets ?? undefined}
             engine={profile?.engine}
+            applyingPreset={applyingPreset}
             onChange={(identity) => setDraft((current) => ({ ...current, identity }))}
             onApplyPreset={applyPreset}
           />
@@ -400,6 +455,22 @@ interface StartupFormProps {
 function StartupForm({ launch, onChange }: StartupFormProps) {
   const urlsId = useId();
   const argsId = useId();
+  // Keep the raw text locally so pressing Enter can leave a trailing empty line
+  // in the textarea. The parent draft stores only trimmed, non-empty lines, so
+  // deriving `value` from it would immediately eat the newline React just saw.
+  // Sync external draft changes during render (React's "adjust state when a prop
+  // changes" pattern) instead of in an effect; only overwrite when the raw text
+  // no longer represents the same trimmed lines.
+  const [urlsText, setUrlsText] = useState(() => launch.startUrls.join("\n"));
+  const [argsText, setArgsText] = useState(() => launch.args.join("\n"));
+  const expectedUrls = launch.startUrls.join("\n");
+  const expectedArgs = launch.args.join("\n");
+  if (parseLines(urlsText).join("\n") !== expectedUrls) {
+    setUrlsText(expectedUrls);
+  }
+  if (parseLines(argsText).join("\n") !== expectedArgs) {
+    setArgsText(expectedArgs);
+  }
 
   return (
     <div className={styles.startup}>
@@ -433,17 +504,13 @@ function StartupForm({ launch, onChange }: StartupFormProps) {
           id={urlsId}
           rows={4}
           aria-describedby={`${urlsId}-hint`}
-          value={launch.startUrls.join("\n")}
+          value={urlsText}
           placeholder={"https://example.com\nabout:blank"}
-          onChange={(event) =>
-            onChange({
-              ...launch,
-              startUrls: event.target.value
-                .split("\n")
-                .map((line) => line.trim())
-                .filter((line) => line.length > 0),
-            })
-          }
+          onChange={(event) => {
+            const value = event.target.value;
+            setUrlsText(value);
+            onChange({ ...launch, startUrls: parseLines(value) });
+          }}
         />
         <span className={styles.hint} id={`${urlsId}-hint`}>
           {t("One address per line. Each must start with https:// or http://, or be about:blank.")}
@@ -456,17 +523,13 @@ function StartupForm({ launch, onChange }: StartupFormProps) {
           id={argsId}
           rows={3}
           aria-describedby={`${argsId}-hint`}
-          value={launch.args.join("\n")}
+          value={argsText}
           placeholder="--disable-features=SomeFeature"
-          onChange={(event) =>
-            onChange({
-              ...launch,
-              args: event.target.value
-                .split("\n")
-                .map((line) => line.trim())
-                .filter((line) => line.length > 0),
-            })
-          }
+          onChange={(event) => {
+            const value = event.target.value;
+            setArgsText(value);
+            onChange({ ...launch, args: parseLines(value) });
+          }}
         />
         <span className={styles.hint} id={`${argsId}-hint`}>
           {t(

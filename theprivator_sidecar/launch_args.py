@@ -119,7 +119,7 @@ _SIDECAR_OWNED_PREFIXES = (
     "--user-agent",
     "--lang",
     "--window-size",
-    "--force-device-scale-factor",
+    "--force-device-scale-factor=",
     "--ignore-certificate-errors",
     "--force-webrtc-ip-handling-policy",
 )

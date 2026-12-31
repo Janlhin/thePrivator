@@ -6,14 +6,16 @@ import json
 import math
 import os
 import re
+import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Mapping, Optional, Union
 
 from .profiles import STORE_DIR
 from .proxy import PROXY_SECRET_FIELD_MARKERS
-from .protocol import JsonObject, RequestId
+from .protocol import JsonObject, RequestId, SidecarError
 
 DIAGNOSTIC_SCHEMA_VERSION = 1
 DIAGNOSTIC_SOURCE = "python-sidecar"
@@ -112,17 +114,21 @@ def append_events(
     path = root / STORE_DIR / DIAGNOSTICS_DIR / DIAGNOSTICS_FILE
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            for record in normalized:
-                handle.write(_encode_record(record) + "\n")
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                # Some test filesystems or platforms may not support fsync; the
-                # append succeeded enough for the caller contract, so continue.
-                pass
-        _trim_log(path)
+        # Two sidecar processes can append concurrently. Append and trim under
+        # one exclusive lock so a rewrite of events.jsonl cannot overwrite
+        # another process's freshly appended records.
+        with _exclusive_log_lock(path.parent):
+            with path.open("a", encoding="utf-8") as handle:
+                for record in normalized:
+                    handle.write(_encode_record(record) + "\n")
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    # Some test filesystems or platforms may not support fsync; the
+                    # append succeeded enough for the caller contract, so continue.
+                    pass
+            _trim_log(path)
         return {"ok": True, "written": len(normalized), "skipped": False}
     except OSError:
         return {
@@ -290,6 +296,40 @@ def _normalize_existing_record(record: Mapping[str, Any]) -> Optional[JsonObject
     if record.get("source") != DIAGNOSTIC_SOURCE:
         return None
     return normalize_event(record, ts=record.get("ts"))
+
+
+@contextmanager
+def _exclusive_log_lock(directory: Path):
+    """Serialize append+trim across processes without using the store-root lease.
+
+    Sidecar commands already hold a shared lease on the store root, so locking
+    the diagnostics directory separately avoids self-deadlock while still
+    coordinating independent writers.
+    """
+    from .storage_access import activity_lock
+
+    lock = None
+    for attempt in range(400):
+        try:
+            lock = activity_lock(directory, exclusive=True, check=False)
+            lock.__enter__()
+            break
+        except (OSError, SidecarError) as exc:
+            # Windows may reject the concurrent lock-file open itself.
+            lock = None
+            if isinstance(exc, SidecarError) and exc.code != "VAULT_BUSY":
+                raise
+            if attempt == 399:
+                raise
+            time.sleep(0.005)
+    try:
+        yield
+    finally:
+        if lock is not None:
+            try:
+                lock.__exit__(None, None, None)
+            except OSError:
+                pass
 
 
 def _trim_log(path: Path) -> None:

@@ -23,10 +23,11 @@ def test_new_target_resumes_only_after_all_overrides_are_acknowledged():
     session = IdentitySession(socket, {'timezone': {'timezoneId': 'Pacific/Honolulu'}}, lambda: ready.append(True))
     session.auto_attach()
     session.handle({'id': 1, 'result': {}})
+    assert ready == [True]
     session.handle({'method': 'Target.attachedToTarget', 'params': {'sessionId': 'page'}})
     assert [item['method'] for item in socket.sent] == ['Target.setAutoAttach', 'Emulation.setTimezoneOverride', 'Target.setAutoAttach']
     session.handle({'id': 2, 'result': {}})
-    assert not ready
+    assert all(item['method'] != 'Runtime.runIfWaitingForDebugger' for item in socket.sent)
     session.handle({'id': 3, 'result': {}})
     assert socket.sent[-1]['method'] == 'Runtime.runIfWaitingForDebugger'
     session.handle({'id': 4, 'result': {}})
@@ -34,6 +35,17 @@ def test_new_target_resumes_only_after_all_overrides_are_acknowledged():
     session.handle({'method': 'Target.attachedToTarget', 'params': {'sessionId': 'popup'}})
     assert socket.sent[-2]['sessionId'] == 'popup'
     assert socket.sent[-2]['method'] == 'Emulation.setTimezoneOverride'
+
+
+def test_ready_does_not_wait_for_completed_target_when_initial_about_blank_is_closed():
+    socket = Socket()
+    ready = []
+    session = IdentitySession(socket, {}, lambda: ready.append(True))
+    session.auto_attach()
+    session.handle({'id': 1, 'result': {}})
+    assert session.completed == set()
+    assert session.root_ready is True
+    assert ready == [True]
 
 
 def test_iframe_inherits_top_level_viewport_but_keeps_other_overrides():

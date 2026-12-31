@@ -27,7 +27,6 @@ from theprivator_sidecar.profiles import (
     PROFILE_STORE_WRITE_FAILED,
     ProfileRecord,
     ProfileStore,
-    STORE_FILE_MODE,
     STORE_VERSION,
 )
 from theprivator_sidecar.protocol import (
@@ -875,7 +874,7 @@ def test_store_file_is_not_readable_by_other_local_accounts(tmp_path):
     store.create("Has Credentials")
 
     store_file = tmp_path / "profile-store" / "profiles.json"
-    assert stat.S_IMODE(store_file.stat().st_mode) == STORE_FILE_MODE
+    assert stat.S_IMODE(store_file.stat().st_mode) == 0o600
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not meaningful on this platform")
@@ -889,7 +888,7 @@ def test_store_file_written_before_the_mode_was_enforced_is_narrowed_on_read(tmp
 
     ProfileStore(tmp_path).list()
 
-    assert stat.S_IMODE(store_file.stat().st_mode) == STORE_FILE_MODE
+    assert stat.S_IMODE(store_file.stat().st_mode) == 0o600
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not meaningful on this platform")
@@ -900,4 +899,216 @@ def test_store_rewrite_does_not_widen_the_mode(tmp_path):
     store.update(profile["id"], "Renamed")
 
     store_file = tmp_path / "profile-store" / "profiles.json"
-    assert stat.S_IMODE(store_file.stat().st_mode) == STORE_FILE_MODE
+    assert stat.S_IMODE(store_file.stat().st_mode) == 0o600
+
+
+def test_firefox_engine_profile_round_trips_through_the_store(tmp_path):
+    from theprivator_sidecar.engines import ENGINE_FIREFOX
+
+    stored = ProfileRecord.create("Fox").to_store_dict()
+    stored["engine"] = ENGINE_FIREFOX
+    stored["defaults"]["browser"] = ENGINE_FIREFOX
+    parsed = ProfileRecord.from_dict(stored)
+    assert parsed.engine == ENGINE_FIREFOX
+    assert parsed.defaults.browser == ENGINE_FIREFOX
+
+    (tmp_path / "profile-store").mkdir()
+    (tmp_path / "profile-store" / "profiles.json").write_text(
+        json.dumps({"storeVersion": 5, "profiles": [stored]}), encoding="utf-8"
+    )
+    listing = ProfileStore(tmp_path).list()
+    assert listing["count"] == 1
+    assert listing["profiles"][0]["engine"] == ENGINE_FIREFOX
+    assert listing["profiles"][0]["defaults"]["browser"] == ENGINE_FIREFOX
+
+    tampered = copy.deepcopy(stored)
+    tampered["defaults"]["browser"] = "chromium"
+    with pytest.raises(SidecarError) as exc_info:
+        ProfileRecord.from_dict(tampered)
+    assert exc_info.value.code == PROFILE_STORE_CORRUPT
+
+
+def test_lock_clears_interrupted_restore_plaintext(tmp_path):
+    from theprivator_sidecar import vault
+
+    ProfileStore(tmp_path).create("Secret")
+    (tmp_path / "sync-state.json").write_text('{"private": true}', encoding="utf-8")
+    assert vault.command(tmp_path, "enable", {"password": "secret123"})["locked"]
+    unlocked = vault.command(tmp_path, "unlock", {"password": "secret123"})
+
+    stage = tmp_path / ".vault-restore"
+    stage.mkdir(mode=0o700)
+    (stage / "profile-store").mkdir(mode=0o700)
+    (stage / "profile-store" / "profiles.json").write_text(
+        '{"plaintext": "secret-value"}', encoding="utf-8"
+    )
+    assert vault.status(tmp_path)["recoveryRequired"] is True
+
+    locked = vault.command(tmp_path, "lock", {"sessionKey": unlocked["sessionKey"]})
+    assert locked == {"enabled": True, "locked": True, "recoveryRequired": False}
+    assert not stage.exists()
+    assert b"secret-value" not in (tmp_path / "vault.bin").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{}, {"sessionKey": None}, {"sessionKey": 123}, {"sessionKey": "not-base64!"}],
+)
+def test_vault_lock_rejects_missing_session_key_as_vault_locked(tmp_path, params):
+    from theprivator_sidecar import vault
+
+    ProfileStore(tmp_path).create("Secret")
+    vault.command(tmp_path, "enable", {"password": "secret123"})
+    with pytest.raises(SidecarError) as exc_info:
+        vault.command(tmp_path, "lock", params)
+    assert exc_info.value.code == "VAULT_LOCKED"
+
+
+def test_vault_restore_preserves_plaintext_when_replace_fails(tmp_path, monkeypatch):
+    from theprivator_sidecar import vault
+
+    ProfileStore(tmp_path).create("Secret")
+    (tmp_path / "sync-state.json").write_text("archived", encoding="utf-8")
+    vault.command(tmp_path, "enable", {"password": "secret123"})
+    # Residual plaintext left by an interrupted seal/unlock cycle.
+    (tmp_path / "sync-state.json").write_text("keep-me", encoding="utf-8")
+    real_replace = vault.os.replace
+
+    def fail_commit(source, destination, *args, **kwargs):
+        origin, target = Path(source), Path(destination)
+        if origin.parent == tmp_path / ".vault-restore" and target == tmp_path / "sync-state.json":
+            raise OSError("simulated replace failure")
+        return real_replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(vault.os, "replace", fail_commit)
+    with pytest.raises(SidecarError):
+        vault.command(tmp_path, "unlock", {"password": "secret123"})
+    assert (tmp_path / "sync-state.json").read_text(encoding="utf-8") == "keep-me"
+    assert vault.read_config(tmp_path)["phase"] == "sealed"
+    assert not (tmp_path / ".vault-restore").exists()
+
+    monkeypatch.undo()
+    unlocked = vault.command(tmp_path, "unlock", {"password": "secret123"})
+    assert unlocked["locked"] is False
+    assert (tmp_path / "sync-state.json").read_text(encoding="utf-8") == "archived"
+
+
+def test_vault_restore_retry_keeps_backup_plaintext_when_the_retry_fails(tmp_path, monkeypatch):
+    from theprivator_sidecar import vault
+
+    ProfileStore(tmp_path).create("Secret")
+    (tmp_path / "sync-state.json").write_text("original", encoding="utf-8")
+    vault.command(tmp_path, "enable", {"password": "secret123"})
+    # Residual plaintext like the one a failed rollback leaves behind.
+    (tmp_path / "profile-store").mkdir(mode=0o700)
+    (tmp_path / "profile-store" / "profiles.json").write_text("keep-me", encoding="utf-8")
+    (tmp_path / "sync-state.json").write_text("keep-me", encoding="utf-8")
+    real_replace = vault.os.replace
+
+    def fail_every_plaintext_move(source, destination, *args, **kwargs):
+        if Path(destination).parent == tmp_path:
+            raise OSError("simulated replace failure")
+        return real_replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(vault.os, "replace", fail_every_plaintext_move)
+    # First restore: every move into the store fails, and so does the rollback,
+    # so the backup stays behind as the only remaining plaintext.
+    with pytest.raises(SidecarError):
+        vault.command(tmp_path, "unlock", {"password": "secret123"})
+    backup = tmp_path / ".vault-restore-previous"
+    assert backup.exists()
+    assert (backup / "profile-store" / "profiles.json").read_text(encoding="utf-8") == "keep-me"
+    assert (backup / "sync-state.json").read_text(encoding="utf-8") == "keep-me"
+    assert vault.status(tmp_path)["recoveryRequired"] is True
+
+    # Retrying must refuse to start while the backup cannot be merged, and it
+    # must never delete the backup first: the old code wiped the only copy at
+    # the entry and then lost it for good when this restore failed again.
+    with pytest.raises(SidecarError):
+        vault.command(tmp_path, "unlock", {"password": "secret123"})
+    assert backup.exists()
+    assert (backup / "profile-store" / "profiles.json").read_text(encoding="utf-8") == "keep-me"
+    assert (backup / "sync-state.json").read_text(encoding="utf-8") == "keep-me"
+    assert vault.status(tmp_path)["recoveryRequired"] is True
+
+
+def test_vault_restore_retry_merges_residual_backup_into_restored_data(tmp_path, monkeypatch):
+    from theprivator_sidecar import vault
+
+    ProfileStore(tmp_path).create("Secret")
+    (tmp_path / "sync-state.json").write_text("original", encoding="utf-8")
+    snapshot = (tmp_path / "profile-store" / "profiles.json").read_text(encoding="utf-8")
+    vault.command(tmp_path, "enable", {"password": "secret123"})
+    (tmp_path / "profile-store").mkdir(mode=0o700)
+    (tmp_path / "profile-store" / "profiles.json").write_text("keep-me", encoding="utf-8")
+    (tmp_path / "sync-state.json").write_text("keep-me", encoding="utf-8")
+    real_replace = vault.os.replace
+
+    def fail_every_plaintext_move(source, destination, *args, **kwargs):
+        if Path(destination).parent == tmp_path:
+            raise OSError("simulated replace failure")
+        return real_replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(vault.os, "replace", fail_every_plaintext_move)
+    with pytest.raises(SidecarError):
+        vault.command(tmp_path, "unlock", {"password": "secret123"})
+    backup = tmp_path / ".vault-restore-previous"
+    assert backup.exists()
+
+    # The retry folds the leftover backup back in and completes, so the final
+    # data matches the committed snapshot and no backup is left behind.
+    monkeypatch.undo()
+    unlocked = vault.command(tmp_path, "unlock", {"password": "secret123"})
+    assert unlocked["locked"] is False
+    assert (tmp_path / "profile-store" / "profiles.json").read_text(encoding="utf-8") == snapshot
+    assert (tmp_path / "sync-state.json").read_text(encoding="utf-8") == "original"
+    assert not backup.exists()
+    assert not (tmp_path / ".vault-restore").exists()
+    assert vault.read_config(tmp_path)["phase"] == "active"
+
+
+def test_write_profiles_fsyncs_the_store_directory(tmp_path, monkeypatch):
+    from theprivator_sidecar import profiles as profile_module
+
+    calls = []
+    monkeypatch.setattr(profile_module, "sync_directory", lambda path: calls.append(Path(path)))
+    store = ProfileStore(tmp_path)
+    profile = store.create("Durable")["profile"]
+    calls.clear()
+    store.update(profile["id"], "Renamed")
+    assert calls == [tmp_path / "profile-store"]
+
+
+def test_local_device_id_is_atomic_and_stable_across_concurrent_readers(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from theprivator_sidecar import profiles as profile_module
+
+    monkeypatch.setattr(profile_module, "_DEVICE_ID_CACHE", {})
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ids = list(pool.map(lambda _: profile_module.local_device_id(tmp_path), range(4)))
+    assert len(set(ids)) == 1
+    assert profile_module.is_uuid(ids[0])
+
+    device_file = tmp_path / "profile-store" / "device.json"
+    assert json.loads(device_file.read_text(encoding="utf-8"))["deviceId"] == ids[0]
+    if os.name == "posix":
+        assert stat.S_IMODE(device_file.stat().st_mode) == 0o600
+    assert not list(device_file.parent.glob(".*.tmp"))
+
+    monkeypatch.setattr(profile_module, "_DEVICE_ID_CACHE", {})
+    assert profile_module.local_device_id(tmp_path) == ids[0]
+
+
+def test_local_device_id_replace_failure_leaves_no_torn_file(tmp_path, monkeypatch):
+    from theprivator_sidecar import profiles as profile_module
+
+    monkeypatch.setattr(profile_module, "_DEVICE_ID_CACHE", {})
+    monkeypatch.setattr(
+        profile_module.os,
+        "replace",
+        lambda source, destination: (_ for _ in ()).throw(OSError("simulated failure")),
+    )
+    assert profile_module.is_uuid(profile_module.local_device_id(tmp_path))
+    device_file = tmp_path / "profile-store" / "device.json"
+    assert not device_file.exists()
+    assert not list(device_file.parent.glob(".*.tmp"))

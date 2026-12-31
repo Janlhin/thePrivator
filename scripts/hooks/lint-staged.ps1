@@ -13,7 +13,7 @@ $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location -LiteralPath $repoRoot
 try {
   $node = (Get-Command node -ErrorAction Stop).Source
-  $bin = Join-Path $repoRoot 'node_modules/.bin'
+  $Paths = @($Paths | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
   $staged = @($Paths | Where-Object { Test-Path -LiteralPath $_ })
   if ($staged.Count -eq 0) {
@@ -23,13 +23,13 @@ try {
 
   $code = @($staged | Where-Object { $_ -match '\.(ts|tsx)$' })
   if ($code.Count -gt 0) {
-    & (Join-Path $bin 'oxlint.ps1') @code --fix --deny-warnings
+    & $node (Join-Path $repoRoot 'node_modules/oxlint/bin/oxlint') @code --fix --deny-warnings
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   }
 
   $css = @($staged | Where-Object { $_ -match '\.css$' })
   if ($css.Count -gt 0) {
-    & (Join-Path $bin 'stylelint.ps1') @css --fix
+    & $node (Join-Path $repoRoot 'node_modules/stylelint/bin/stylelint.mjs') @css --fix
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   }
 

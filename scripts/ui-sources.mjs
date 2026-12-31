@@ -81,9 +81,9 @@ export function readUiSources(rootDir, { includeTests = false, subdirectory = "s
 
 /** Files subject to the negative rules: everything except the declared exemptions. */
 export function readGuardedUiSources(rootDir, options = {}) {
-  const { files, count } = readUiSources(rootDir, options);
+  const { files } = readUiSources(rootDir, options);
   const guarded = files.filter((file) => !UI_SOURCE_NEGATIVE_RULE_EXEMPTIONS.has(file.path));
-  return { files: guarded, combined: guarded.map((file) => file.text).join("\n"), count };
+  return { files: guarded, combined: guarded.map((file) => file.text).join("\n"), count: guarded.length };
 }
 
 function statSyncSafe(target) {

@@ -15,6 +15,12 @@ const uiSourceModules: Record<string, string> = import.meta.glob("../**/*.{ts,ts
   eager: true,
 });
 
+const cssModules: Record<string, string> = import.meta.glob("../**/*.module.css", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
 /** Test files carry raw command names, mocks, and unsafe sentinels on purpose. */
 const TEST_SOURCE_PATTERN = /\.(test|spec)\.tsx?$/;
 
@@ -168,5 +174,25 @@ describe("UI source guard", () => {
     expect(paths).not.toContain(INVOKE_BOUNDARY_MODULE);
     expect(paths.every((path) => !TEST_SOURCE_PATTERN.test(path))).toBe(true);
     expect(paths.length).toBeGreaterThanOrEqual(5);
+  });
+});
+
+describe("business CSS token guard", () => {
+  it("uses tokens instead of hardcoded colors or numeric z-index values", () => {
+    // Stylelint runs outside the frontend test suite and only rejects hex
+    // colors, so rgb() literals, data-URI colors and z-index numbers slipped in.
+    const forbidden: Array<[string, RegExp]> = [
+      ["hex color", /#[0-9a-fA-F]{3,8}\b/],
+      ["rgb color", /\brgba?\s*\(/],
+      ["numeric z-index", /z-index\s*:\s*\d+/],
+    ];
+    const violations: string[] = [];
+    for (const [path, text] of Object.entries(cssModules)) {
+      for (const [label, pattern] of forbidden) {
+        if (pattern.test(text)) violations.push(`${path}: ${label}`);
+      }
+    }
+    expect(Object.keys(cssModules).length).toBeGreaterThanOrEqual(15);
+    expect(violations).toEqual([]);
   });
 });

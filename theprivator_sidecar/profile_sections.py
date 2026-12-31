@@ -127,7 +127,7 @@ def normalize_organization(value: Any) -> JsonObject:
         raise _organization_error("Profile favorite must be true or false.")
 
     color = record.get("color")
-    if color is not None and (not isinstance(color, str) or not _COLOR_RE.match(color)):
+    if color is not None and (not isinstance(color, str) or not _COLOR_RE.fullmatch(color)):
         raise _organization_error("Profile color must be a #rrggbb value or null.")
 
     return {
@@ -273,7 +273,7 @@ def _optional_timestamp(value: Any, label: str) -> Optional[str]:
     """
     if value is None:
         return None
-    if not isinstance(value, str) or not _UTC_ISO_RE.match(value):
+    if not isinstance(value, str) or not _UTC_ISO_RE.fullmatch(value):
         raise _organization_error(f"Profile {label} must be a UTC timestamp or null.")
     return value
 

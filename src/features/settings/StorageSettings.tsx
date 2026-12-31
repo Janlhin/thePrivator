@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { getStorageUsage, normalizeSidecarError, type StorageUsage } from "../../sidecar/client";
 import styles from "./SettingsPage.module.css";
@@ -11,23 +11,40 @@ export function StorageSettings() {
   const [usage, setUsage] = useState<StorageUsage | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  async function refresh() {
+  const sequenceRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sequenceRef.current += 1;
+    };
+  }, []);
+
+  const refresh = useCallback(async () => {
+    const sequence = ++sequenceRef.current;
     setBusy(true);
     setError("");
     try {
-      setUsage(await getStorageUsage());
+      const snapshot = await getStorageUsage();
+      if (!mountedRef.current || sequenceRef.current !== sequence) return;
+      setUsage(snapshot);
     } catch (e) {
-      setError(normalizeSidecarError(e).message);
+      if (mountedRef.current && sequenceRef.current === sequence) {
+        setError(normalizeSidecarError(e).message);
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && sequenceRef.current === sequence) setBusy(false);
     }
-  }
+  }, []);
+
   useEffect(() => {
     // Mount reads storage usage from the sidecar; no user event can trigger this
     // initial load, so the effect stays as the external-system synchronization.
     // oxlint-disable-next-line react/set-state-in-effect
     void refresh();
-  }, []);
+  }, [refresh]);
   return (
     <div className={styles.page}>
       <h1>{t("Disk usage")}</h1>

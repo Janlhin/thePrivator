@@ -267,3 +267,91 @@ class TestSetAside:
         assert first is not None and second is not None
         assert (root / CONFLICTS_DIR / first / "Preferences").read_text() == "first"
         assert (root / CONFLICTS_DIR / second / "Preferences").read_text() == "second"
+
+
+class TestPullFailureRollback:
+    """The two P0 failure modes: lost browsing data and inflated revision."""
+
+    def _two_devices(self, tmp_path):
+        root_a, store_a = device(tmp_path, "a")
+        created = store_a.create("Banking")["profile"]
+        seed_user_data(root_a, store_a, created["id"], "remote session")
+        root_b, store_b = device(tmp_path, "b")
+        apply_pull(root_b, build_push_payload(root_a, created["id"]), keep_local_copy=False)
+        seed_user_data(root_b, store_b, created["id"], "local session still logged in")
+        return root_a, store_a, root_b, store_b, created["id"]
+
+    def test_a_failed_swap_moves_the_original_browsing_data_back(self, tmp_path, monkeypatch):
+        """A pull that fails after set-aside must leave the user's real session
+        at its original path, not stranded in an unshown conflicts/ directory."""
+        import theprivator_sidecar.sync.apply as apply_module
+
+        root_a, store_a, root_b, store_b, profile_id = self._two_devices(tmp_path)
+        store_a.update(profile_id, "Renamed Remotely")
+        previous = store_b.get(profile_id)
+        payload = build_push_payload(root_a, profile_id)
+
+        def fail_install(store_root, record, staged_data):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(apply_module, "_install_user_data", fail_install)
+        with pytest.raises(OSError):
+            apply_pull(root_b, payload, keep_local_copy=True, expected_profile_id=profile_id)
+
+        local_data = Path(chromium.resolve_user_data_path(root_b, store_b.get(profile_id)))
+        assert (local_data / "Preferences").read_text(encoding="utf-8") == "local session still logged in"
+        assert list((root_b / CONFLICTS_DIR).iterdir()) == []
+        assert store_b.get(profile_id).name == previous.name
+        assert store_b.get(profile_id).sync["revision"] == previous.sync["revision"]
+
+    def test_rollback_restores_every_field_and_the_original_revision(self, tmp_path, monkeypatch):
+        """Restoring via per-field update_* calls went through _evolve() and
+        inflated the revision by one per field, creating a permanent conflict."""
+        import theprivator_sidecar.sync.apply as apply_module
+
+        root_a, store_a, root_b, store_b, profile_id = self._two_devices(tmp_path)
+        store_a.update(profile_id, "Remote Name")
+        store_a.update_proxy(
+            profile_id,
+            {"proxyVersion": 1, "mode": "fixedServer", "protocol": "http",
+             "host": "10.1.2.3", "port": 8080, "credentials": None},
+        )
+        previous = store_b.get(profile_id)
+        payload = build_push_payload(root_a, profile_id)
+
+        def fail_install(store_root, record, staged_data):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(apply_module, "_install_user_data", fail_install)
+        with pytest.raises(OSError):
+            apply_pull(root_b, payload, keep_local_copy=True, expected_profile_id=profile_id)
+
+        restored = store_b.get(profile_id)
+        assert restored.sync["revision"] == previous.sync["revision"]
+        assert restored.updatedAt == previous.updatedAt
+        assert (restored.name, restored.identity, restored.proxy, restored.organization,
+                restored.launch, restored.lifecycle) == (
+            previous.name, previous.identity, previous.proxy, previous.organization,
+            previous.launch, previous.lifecycle,
+        )
+
+    def test_a_payload_for_another_profile_is_refused(self, tmp_path):
+        root_a, store_a = device(tmp_path, "a")
+        first = store_a.create("First")["profile"]
+        second = store_a.create("Second")["profile"]
+        root_b, store_b = device(tmp_path, "b")
+        apply_pull(root_b, build_push_payload(root_a, second["id"]), keep_local_copy=False)
+        seed_user_data(root_b, store_b, second["id"], "second session")
+
+        with pytest.raises(SidecarError) as caught:
+            apply_pull(
+                root_b,
+                build_push_payload(root_a, first["id"]),
+                keep_local_copy=True,
+                expected_profile_id=second["id"],
+            )
+
+        assert caught.value.code == SYNC_PAYLOAD_INVALID
+        assert store_b.get(second["id"]).name != first["name"]
+        second_data = Path(chromium.resolve_user_data_path(root_b, store_b.get(second["id"])))
+        assert (second_data / "Preferences").read_text(encoding="utf-8") == "second session"

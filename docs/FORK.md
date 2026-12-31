@@ -46,7 +46,7 @@
 - `docs/`：上游既有文档与截图。
 - `index.html`、`img/`、根目录既有截图 PNG：上游既有页面与素材。
 - `package.json`、`package-lock.json`、`requirements.txt`、`requirements-dev.txt`、`requirements-automation.txt`、`setup.py`、`MANIFEST.in`、`tsconfig.json`、`vite.config.ts`、`vitest.setup.ts`：上游清单、锁文件与构建配置。
-- `README.md`、`LICENSE`、`CHANGELOG.md`、`FINGERPRINTING_V3.md`：上游既有正文与许可。
+- `README.md`、`LICENSE`、`CHANGELOG.md`、`docs/FINGERPRINTING_V3.md`：上游既有正文与许可。
 - `.github/workflows/ci.yml`、`.github/workflows/release.yml`：上游既有工作流，本批不改动、不复刻。
 
 如确需改动上述内容，应先向上游提交并在本仓同步，而不是在 fork 内单独魔改。

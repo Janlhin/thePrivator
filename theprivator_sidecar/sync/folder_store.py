@@ -33,7 +33,7 @@ MAX_KEY_LENGTH = 200
 SYNC_FILE_MODE = 0o600
 SYNC_DIR_MODE = 0o700
 
-_KEY_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_KEY_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 # Debris the syncing clients leave next to a real file when two devices wrote at
 # once. These are never data: reading one would present another device's older
@@ -81,9 +81,18 @@ class FolderRemoteStore(RemoteStore):
         probe = self._root / f".theprivator-write-probe-{uuid.uuid4().hex[:8]}"
         try:
             probe.write_bytes(b"")
+        except OSError as error:
+            _cleanup_probe(probe)
+            return RemoteHealth(True, False, f"The sync folder is not writable: {error.strerror or error}.")
+        try:
             probe.unlink()
         except OSError as error:
-            return RemoteHealth(True, False, f"The sync folder is not writable: {error.strerror or error}.")
+            _cleanup_probe(probe)
+            return RemoteHealth(
+                True,
+                False,
+                f"The sync folder probe could not be removed: {error.strerror or error}.",
+            )
         return RemoteHealth(True, True, "The sync folder is readable and writable.")
 
     # -- objects -----------------------------------------------------------
@@ -106,7 +115,14 @@ class FolderRemoteStore(RemoteStore):
                 # Listed a moment ago, gone now: another device deleted it, or
                 # the syncing client has not finished materialising it.
                 continue
-            entries.append(RemoteEntry(key=relative, size=size, etag=self._etag(path)))
+            if size > MAX_OBJECT_BYTES:
+                # An unrelated huge file dropped into the shared folder must not
+                # make plan() hash it in full or stall the sync loop.
+                continue
+            etag = self._etag(path)
+            if not etag:
+                continue
+            entries.append(RemoteEntry(key=relative, size=size, etag=etag))
         return entries
 
     def get(self, key: str) -> Optional[bytes]:
@@ -140,6 +156,11 @@ class FolderRemoteStore(RemoteStore):
 
         path = self._resolve(key).path
         current = self._etag_if_present(path)
+        if current == "":
+            raise SidecarError(
+                code=SYNC_ROOT_INVALID,
+                message="A sync folder object is larger than this build will read.",
+            )
         if current != expected_etag:
             # Not an error: on a shared folder losing a write is a normal
             # outcome, and the caller decides whether to merge or retry.
@@ -215,8 +236,13 @@ class FolderRemoteStore(RemoteStore):
     def _write_atomically(self, path: Path, data: bytes) -> None:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            os.chmod(path.parent, SYNC_DIR_MODE)
+            restrict_owner_only(path.parent, SYNC_DIR_MODE)
         except OSError:
+            if os.name == "nt":
+                raise SidecarError(
+                    code=SYNC_ROOT_INVALID,
+                    message="The sync folder could not be restricted to this user.",
+                )
             # A sync folder often lives on a filesystem with its own permission
             # model; failing the write over a mode we cannot set would make the
             # feature unusable there for no security gain.
@@ -229,7 +255,7 @@ class FolderRemoteStore(RemoteStore):
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.chmod(temporary_path, SYNC_FILE_MODE)
+            restrict_owner_only(temporary_path, SYNC_FILE_MODE)
             # Rename rather than write in place: a syncing client watching this
             # directory must never see a half-written file and upload it.
             os.replace(temporary_path, path)
@@ -245,12 +271,18 @@ class FolderRemoteStore(RemoteStore):
 
         Two machines sharing a folder do not share a clock, and a syncing client
         rewrites mtimes as it pleases. Ordering by time would silently prefer
-        whichever device is running fast.
+        whichever device is running fast. Reading stops at MAX_OBJECT_BYTES + 1
+        so an oversized file cannot stall the caller with unbounded hashing;
+        an empty string means "too large or unreadable" to callers.
         """
         digest = hashlib.sha256()
+        total = 0
         try:
             with path.open("rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    total += len(chunk)
+                    if total > MAX_OBJECT_BYTES:
+                        return ""
                     digest.update(chunk)
         except OSError:
             return ""
@@ -259,8 +291,7 @@ class FolderRemoteStore(RemoteStore):
     def _etag_if_present(self, path: Path) -> Optional[str]:
         if not path.exists():
             return None
-        etag = self._etag(path)
-        return etag or None
+        return self._etag(path)
 
     def _resolve(self, key: str) -> _Resolved:
         return _Resolved(path=self._root / _validated_key(key))
@@ -288,7 +319,7 @@ def _validated_key(key: Any, *, allow_directory: bool = False) -> str:
         raise SidecarError(code=SYNC_ROOT_INVALID, message="A sync object key is nested too deeply.")
 
     for segment in segments:
-        if not _KEY_SEGMENT.match(segment):
+        if not _KEY_SEGMENT.fullmatch(segment):
             raise SidecarError(
                 code=SYNC_ROOT_INVALID,
                 message="A sync object key may only contain letters, digits, dots, dashes and underscores.",
@@ -324,3 +355,108 @@ def make_lock(device_id: str, device_label: str) -> RemoteLock:
         acquired_at=utc_now_iso(),
         nonce=uuid.uuid4().hex,
     )
+
+
+def _cleanup_probe(probe: Path) -> None:
+    try:
+        probe.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def restrict_owner_only(path: Path, mode: int) -> None:
+    """Restrict a sync file or directory to the current OS user.
+
+    On POSIX the mode bits are enough. On Windows ``os.chmod`` only toggles the
+    read-only attribute and leaves inherited ACEs for other local accounts
+    intact, so a DACL containing solely the current user's SID is written.
+    """
+    if os.name == "nt":
+        _restrict_windows_acl(path)
+    else:
+        os.chmod(path, mode)
+
+
+def _restrict_windows_acl(path: Path) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class SID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+    class TOKEN_USER(ctypes.Structure):
+        _fields_ = [("User", SID_AND_ATTRIBUTES)]
+
+    class TRUSTEE_W(ctypes.Structure):
+        _fields_ = [
+            ("pMultipleTrustee", ctypes.c_void_p),
+            ("MultipleTrusteeOperation", ctypes.c_int),
+            ("TrusteeForm", ctypes.c_int),
+            ("TrusteeType", ctypes.c_int),
+            ("ptstrName", ctypes.c_void_p),
+        ]
+
+    class EXPLICIT_ACCESS_W(ctypes.Structure):
+        _fields_ = [
+            ("grfAccessPermissions", wintypes.DWORD),
+            ("grfAccessMode", ctypes.c_int),
+            ("grfInheritance", wintypes.DWORD),
+            ("Trustee", TRUSTEE_W),
+        ]
+
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    advapi32.SetEntriesInAclW.argtypes = [
+        wintypes.ULONG, ctypes.POINTER(EXPLICIT_ACCESS_W),
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_int, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise OSError(ctypes.get_last_error(), "OpenProcessToken failed")
+    try:
+        size = wintypes.DWORD()
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        buffer = ctypes.create_string_buffer(size.value)
+        if not advapi32.GetTokenInformation(token, 1, buffer, size, ctypes.byref(size)):
+            raise OSError(ctypes.get_last_error(), "GetTokenInformation failed")
+        sid = ctypes.cast(buffer, ctypes.POINTER(TOKEN_USER)).contents.User.Sid
+    finally:
+        kernel32.CloseHandle(token)
+
+    access = EXPLICIT_ACCESS_W()
+    access.grfAccessPermissions = 0x001F01FF  # FILE_ALL_ACCESS
+    access.grfAccessMode = 2  # GRANT_ACCESS
+    access.grfInheritance = 0  # NO_INHERITANCE
+    access.Trustee.TrusteeForm = 0  # TRUSTEE_IS_SID
+    access.Trustee.TrusteeType = 1  # TRUSTEE_IS_USER
+    access.Trustee.ptstrName = sid
+
+    acl = ctypes.c_void_p()
+    status = advapi32.SetEntriesInAclW(1, ctypes.byref(access), None, ctypes.byref(acl))
+    if status != 0:
+        raise OSError(status, "SetEntriesInAclW failed")
+    try:
+        # SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        status = advapi32.SetNamedSecurityInfoW(
+            str(path), 1, 0x80000004, None, None, acl, None,
+        )
+        if status != 0:
+            raise OSError(status, "SetNamedSecurityInfoW failed")
+    finally:
+        kernel32.LocalFree(acl)

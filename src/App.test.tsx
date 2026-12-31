@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 
 // The profile surfaces have their own suites; here they stand in for themselves
 // so this file stays a test of routing rather than a second slow copy of both.
@@ -30,6 +30,7 @@ vi.mock("./windowControls", () => ({
 }));
 
 import { App } from "./App";
+import { writePreference } from "./i18n/language";
 
 function navigate(hash: string) {
   window.location.hash = hash;
@@ -43,6 +44,7 @@ describe("App", () => {
 
   afterEach(() => {
     window.location.hash = "";
+    writePreference("system");
   });
 
   it("opens on the profile table", () => {
@@ -286,5 +288,58 @@ describe("App sidebar counts", () => {
 
     const status = await screen.findByLabelText(/global product status/i);
     expect(await within(status).findByLabelText("Sidecar: Unavailable")).toBeInTheDocument();
+  });
+
+  it("ignores a running id for a profile that no longer exists", async () => {
+    vi.mocked(invoke).mockImplementation((command: string) => {
+      if (command === "profiles_list") {
+        return Promise.resolve(
+          envelope({ storeVersion: 4, profiles: [record(ALPHA, "Alpha")], count: 1 }),
+        ) as ReturnType<typeof invoke>;
+      }
+      if (command === "profiles_trash_list") {
+        return Promise.resolve(envelope({ storeVersion: 4, profiles: [], count: 0 })) as ReturnType<typeof invoke>;
+      }
+      if (command === "chromium_status") {
+        return Promise.resolve(
+          envelope({
+            runningCount: 2,
+            profiles: [ALPHA, GONE].map((profileId) => ({
+              profileId,
+              status: "running",
+              pid: 1,
+              startedAt: "2026-01-01T00:00:00.000Z",
+              userDataDir: `profile-store/profiles/${profileId}/user-data`,
+            })),
+            reconciled: [],
+          }),
+        ) as ReturnType<typeof invoke>;
+      }
+      return Promise.reject(new Error(`unexpected command: ${command}`));
+    });
+
+    render(<App />);
+    const rail = await screen.findByRole("navigation", { name: /profile folders and views/i });
+    expect(await within(rail).findByRole("link", { name: "Running, 1 profile" })).toBeInTheDocument();
+    const status = await screen.findByLabelText(/global product status/i);
+    expect(within(status).getByLabelText("Running: 1")).toBeInTheDocument();
+  });
+
+  it("updates the disk usage text when the language changes while still loading", () => {
+    vi.mocked(invoke).mockImplementation((command: string, args: unknown) => {
+      if (command === "desktop_data" && (args as { action?: string }).action === "storage.usage") {
+        return new Promise(() => {}) as ReturnType<typeof invoke>;
+      }
+      return Promise.reject(new Error(`unexpected command: ${command}`));
+    });
+
+    render(<App />);
+    const status = screen.getByLabelText(/global product status/i);
+    expect(within(status).getByLabelText("App data: Measuring…")).toBeInTheDocument();
+
+    act(() => {
+      writePreference("zh");
+    });
+    expect(within(status).getByLabelText("应用数据: 正在测量…")).toBeInTheDocument();
   });
 });

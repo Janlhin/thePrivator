@@ -251,9 +251,10 @@ function assertLeaseRuntimePayload(runtime, expectedProfileId, expectedStatus, p
     { phase },
   );
   assert(
-    Number.isInteger(runtime.runningCount) && runtime.runningCount >= 0,
-    "Automation lease runtime runningCount was invalid.",
-    { phase },
+    Number.isInteger(runtime.runningCount) &&
+      (expectedStatus === "running" ? runtime.runningCount >= 1 : runtime.runningCount === 0),
+    "Automation lease runtime runningCount contradicts the expected profile status.",
+    { phase, expectedStatus, runningCount: runtime.runningCount },
   );
   assert(isPlainObject(runtime.profile), "Automation lease runtime profile payload was missing.", { phase });
   assert(runtime.profile.profileId === expectedProfileId, "Automation lease runtime profile id mismatch.", {

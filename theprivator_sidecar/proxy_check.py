@@ -32,7 +32,7 @@ from .proxy import (
     public_proxy_summary,
 )
 from .proxy_proof import PROXY_PROOF_SCHEMA_VERSION, collect_proxy_proof
-from .proxy_runtime import build_proxy_runtime_plan
+from .proxy_runtime import _host_for_chromium, build_proxy_runtime_plan
 
 PROXY_CHECK_VERSION = 1
 PROXY_CHECK_SCOPE_LOCAL_FIXTURE = "sidecar-managed-local-fixture"
@@ -367,7 +367,7 @@ def _public_exit_via_requests(proxy: Mapping[str, Any]) -> Mapping[str, Any]:
     port = proxy.get("port")
     if not isinstance(protocol, str) or not isinstance(host, str) or not isinstance(port, int):
         raise ValueError("invalid proxy")
-    proxy_url = f"{protocol}://{_proxy_authority(proxy)}{host}:{port}"
+    proxy_url = f"{protocol}://{_proxy_authority(proxy)}{_host_for_chromium(host)}:{port}"
     # Never inherit environment proxies/netrc or follow a redirect onto a
     # different route. Advisory failure must not become a direct-IP lookup.
     with requests.Session() as session:

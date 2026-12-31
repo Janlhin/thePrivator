@@ -36,8 +36,11 @@ two.
 
 ## Criterion 3 — README table matches the code matrix
 
-`capability_matrix_rows()` and the "Engine capability differences" table were read
-side by side. All seven rows agree:
+`capability_matrix_rows()` serializes five capability fields (`executable`,
+`launch`, `cookies`, `fingerprint`, `automation`) plus `engine`/`label`, and the
+"Engine capability differences" table was read side by side. All six rows agree;
+the matrix has no proxy dimension (proxy authentication lives in
+`theprivator_sidecar/proxy_runtime.py`):
 
 | Row | Matrix | README |
 | --- | --- | --- |
@@ -47,7 +50,6 @@ side by side. All seven rows agree:
 | Cookie store | `cookies.sqlite` | same |
 | Fingerprint | unavailable, with reason | same wording |
 | Automation | unavailable, with reason | same wording |
-| Authenticated proxy | native preferences, no relay | same |
 
 ## What remains unproven
 

@@ -5,7 +5,7 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
 };
 use tauri::Manager;
 
@@ -49,6 +49,9 @@ pub struct DiagnosticStore {
     /// taken after appending, so two writers interleaving lose each other's lines.
     /// Arc keeps clones of the store sharing one lock.
     write_lock: Arc<Mutex<()>>,
+    /// Bounded append counter used to sample line-count checks instead of
+    /// rewriting and fsyncing the whole log on every append.
+    append_count: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +87,7 @@ impl DiagnosticStore {
         Ok(Self {
             app_data_root,
             write_lock: Arc::new(Mutex::new(())),
+            append_count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -138,13 +142,28 @@ impl DiagnosticStore {
                 .create(true)
                 .append(true)
                 .open(&path)?;
+            let mut added_bytes: u64 = 0;
             for record in &normalized {
-                file.write_all(encode_record(record).as_bytes())?;
+                let encoded = encode_record(record);
+                added_bytes += encoded.len() as u64 + 1;
+                file.write_all(encoded.as_bytes())?;
                 file.write_all(b"\n")?;
             }
             file.flush()?;
-            let _ = file.sync_data();
-            trim_log(&path)?;
+            drop(file);
+            // Only rewrite/trim when a retention bound is actually at risk.
+            // Calling sync_data + full rewrite on every append was O(n^2) and
+            // blocked Tokio workers for seconds on a short burst.
+            let current_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(added_bytes);
+            let sampled = self.append_count.fetch_add(1, Ordering::Relaxed);
+            let needs_trim = current_bytes > MAX_LOG_BYTES as u64
+                || normalized.len() > 16
+                || sampled % 16 == 0;
+            if needs_trim && (read_bounded_lines(&path).len() > MAX_LOG_LINES
+                || current_bytes > MAX_LOG_BYTES as u64)
+            {
+                trim_log(&path)?;
+            }
             Ok(())
         })();
 

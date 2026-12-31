@@ -48,12 +48,13 @@ function seedCapabilityRoot({ permissions } = {}) {
 
   const defaultPermissions = [
     "core:default",
+    "core:window:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
     "dialog:allow-open",
     "dialog:allow-save",
-    {
-      identifier: "shell:allow-spawn",
-      allow: [{ name: "binaries/theprivator-sidecar", sidecar: true }],
-    },
   ];
 
   writeJson(join(root, "src-tauri", "capabilities", "default.json"), {
@@ -147,21 +148,30 @@ describe("verify-m005-s01 argument contract", () => {
 });
 
 describe("verify-m005-s01 capability boundary", () => {
-  it("accepts only dialog open/save plus fixed sidecar spawn permissions", () => {
+  it("accepts exactly the fixed core/window and dialog open/save permissions", () => {
     const root = seedCapabilityRoot();
     try {
       expect(assertM005CapabilityConfig({ rootDir: root })).toMatchObject({
         dialogPlugin: "registered",
         filesystemAuthority: "absent",
         shellOpenAuthority: "absent",
-        permissions: ["core:default", "dialog:allow-open", "dialog:allow-save", "shell:allow-spawn"].sort(),
+        permissions: [
+          "core:default",
+          "core:window:default",
+          "core:window:allow-start-dragging",
+          "core:window:allow-minimize",
+          "core:window:allow-toggle-maximize",
+          "core:window:allow-close",
+          "dialog:allow-open",
+          "dialog:allow-save",
+        ].sort(),
       });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("rejects filesystem and shell-open capability drift", () => {
+  it("rejects filesystem, shell-open, and removed shell:allow-spawn capability drift", () => {
     const root = seedCapabilityRoot({
       permissions: [
         "core:default",

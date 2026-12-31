@@ -28,7 +28,7 @@ export interface ProfileData {
   runningCount: number;
   loading: boolean;
   error: SidecarClientError | null;
-  refresh: () => void;
+  refresh: () => void | Promise<void>;
 }
 
 export function useProfileData(includeTrash: boolean): ProfileData {
@@ -50,11 +50,11 @@ export function useProfileData(includeTrash: boolean): ProfileData {
     };
   }, []);
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback((): Promise<void> => {
     const sequence = sequenceRef.current + 1;
     sequenceRef.current = sequence;
 
-    void (async () => {
+    return (async () => {
       try {
         const [list, status, trash] = await Promise.all([
           listProfiles(),
@@ -101,5 +101,8 @@ export function useProfileData(includeTrash: boolean): ProfileData {
   );
 
   const proxyChecks = useProxyChecks(rows);
-  return { proxyChecks, rows, trashed, runningCount: runningIds.size, loading, error, refresh };
+  // Count only rows still in the library: a stale running id from the sidecar
+  // must not make the status bar disagree with the sidebar and the table.
+  const runningCount = rows.filter((row) => row.running).length;
+  return { proxyChecks, rows, trashed, runningCount, loading, error, refresh };
 }

@@ -59,10 +59,43 @@ def valid_observation() -> dict[str, Any]:
             "devicePixelRatio": 1,
             "screen": {"width": 1920, "height": 1080, "colorDepth": 24},
         },
-        "canvas": {"supported": True, "signature": "data:image/png;base64,abc"},
+        "canvas": {
+            "supported": True,
+            "signature": "data:image/png;base64,abc",
+            "firstSignature": "data:image/png;base64,abc",
+            "secondSignature": "data:image/png;base64,abc",
+            "stable": True,
+            "blobFirst": "1a2b3c",
+            "blobSecond": "1a2b3c",
+            "blobStable": True,
+            "pixelsUnchanged": True,
+        },
         "webgl": {"supported": True, "vendor": "Google Inc.", "renderer": "ANGLE"},
-        "audio": {"supported": True, "sample": [0, 0.125, -0.25]},
-        "webrtc": {"supported": True, "icePolicy": "all", "errorName": None},
+        "audio": {
+            "supported": True,
+            "sample": [0, 0.125, -0.25],
+            "floatTimeDomain": [0, 0.1],
+            "byteTimeDomain": [128, 129],
+            "byteFrequency": [12, 13],
+        },
+        "webrtc": {
+            "supported": True,
+            "icePolicy": "all",
+            "relayOnly": False,
+            "protoCreateOffer": True,
+            "staticGenerateCertificate": True,
+            "errorName": None,
+        },
+        "permissions": {"supported": True, "state": "prompt", "eventTarget": True, "dispatchEvent": True},
+        "mediaDevices": {"supported": True, "count": 2, "kinds": ["audioinput", "audiooutput"], "ids": ["a", "b"]},
+        "geolocation": {"supported": True, "getCurrentPosition": True, "watchPosition": True},
+        "runtime": {
+            "configGlobalExposed": False,
+            "timezoneOffset": 300,
+            "resolvedTimeZone": "America/New_York",
+            "numberFormatLocale": "en-US",
+            "ports": {"localPageExempt": True, "probe": "skipped"},
+        },
     }
 def valid_surface_proof() -> dict[str, Any]:
     initial = valid_observation()
@@ -597,3 +630,49 @@ def test_validate_observation_rejects_unknown_debug_fields():
         validate_identity_observation(observation)
 
     assert_sidecar_error(nested_exc)
+
+
+def test_validate_observation_covers_all_injected_surfaces_and_bounds_debug_fields():
+    observation = valid_observation()
+    observation["browser"]["userAgentData"]["highEntropy"].update({"fullVersion": "120.0.0.0", "wow64": False})
+    observation["canvas"].update({"blobStable": False, "pixelsUnchanged": False})
+    observation["audio"]["byteTimeDomain"] = [128, 129, 130]
+    observation["webrtc"].update({"protoCreateOffer": False, "staticGenerateCertificate": False})
+    observation["permissions"] = {"supported": True, "state": "denied", "eventTarget": False, "dispatchEvent": False}
+    observation["runtime"]["configGlobalExposed"] = True
+
+    validated = validate_identity_observation(observation)
+
+    assert validated["browser"]["userAgentData"]["highEntropy"]["wow64"] is False
+    assert validated["canvas"]["pixelsUnchanged"] is False
+    assert validated["permissions"]["eventTarget"] is False
+    assert validated["runtime"]["configGlobalExposed"] is True
+
+    observation["runtime"]["debugUrl"] = "ws://127.0.0.1:45678/devtools/page/leak"
+    with pytest.raises(SidecarError) as exc_info:
+        validate_identity_observation(observation)
+    assert_sidecar_error(exc_info)
+
+
+def test_proof_collector_script_is_valid_js_and_exercises_every_hook_surface(tmp_path):
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required for collector script syntax validation")
+    script = tmp_path / "collector.js"
+    script.write_text(PROOF_COLLECTOR_SCRIPT, encoding="utf-8")
+    completed = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 0, completed.stderr
+    for expected in (
+        "getByteTimeDomainData",
+        "canvas.toBlob",
+        "permissions.query",
+        "enumerateDevices",
+        "getTimezoneOffset",
+        "NumberFormat",
+        "createAnalyser",
+        "readPixels",
+    ):
+        assert expected in PROOF_COLLECTOR_SCRIPT

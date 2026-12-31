@@ -31,6 +31,7 @@ def assert_rejected(args):
         ["--window-position=100,50"],
         ["--force-color-profile=srgb"],
         ["--renderer-process-limit=4"],
+        ["--force-device-scale-factor-reset"],
     ],
 )
 def test_curated_switches_pass(args):
@@ -51,6 +52,7 @@ def test_curated_switches_pass(args):
         ("--disable-extensions-except=/tmp/x", "would drop the identity extension"),
         ("--remote-debugging-port=9222", "the sidecar owns DevTools"),
         ("--user-agent=Spoofed", "the identity engine owns this"),
+        ("--force-device-scale-factor=2", "the identity engine owns scale factor"),
         ("--disable-web-security", "neuters the identity extension"),
         ("--no-sandbox", "removes the process sandbox"),
         ("--headless", "changes the browser's whole shape"),

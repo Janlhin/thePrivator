@@ -171,6 +171,16 @@ def import_legacy_profiles(
         try:
             _copy_user_data(source_user_data, destination)
         except SidecarError as error:
+            # The record was created from the scan-time metadata, which claimed
+            # user data existed. Correct it when the copy failed so the stored
+            # record agrees with the empty user-data directory.
+            try:
+                store.update_import_metadata(
+                    profile_id,
+                    {**_candidate_metadata(candidate), "hasUserData": False},
+                )
+            except SidecarError:
+                pass
             outcomes.append(
                 _partial_outcome(
                     legacy_id=legacy_id,
@@ -548,7 +558,7 @@ def _copy_user_data(source: Path, destination: Path) -> None:
             raise _copy_error()
         destination_parent = destination.parent
         temp_destination = destination_parent / f".{destination.name}.legacy-import-{uuid.uuid4().hex}.tmp"
-        destination_parent.mkdir(parents=True, exist_ok=True)
+        destination_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temp_destination.mkdir(mode=0o700)
         copy_committed = False
         try:
@@ -565,7 +575,7 @@ def _copy_user_data(source: Path, destination: Path) -> None:
                     shutil.rmtree(temp_destination, ignore_errors=True)
                 if not destination.exists():
                     try:
-                        destination.mkdir(parents=True, exist_ok=True)
+                        destination.mkdir(parents=True, exist_ok=True, mode=0o700)
                     except OSError:
                         pass
     except SidecarError:
@@ -587,10 +597,12 @@ def _copy_directory_contents(source: Path, destination: Path, *, skip_runtime: b
             entry_path = Path(entry.path)
             target_path = destination / entry.name
             if entry.is_dir(follow_symlinks=False):
-                target_path.mkdir()
+                target_path.mkdir(mode=0o700)
                 _copy_directory_contents(entry_path, target_path)
             elif entry.is_file(follow_symlinks=False):
                 shutil.copy2(entry_path, target_path, follow_symlinks=False)
+                if os.name == "posix":
+                    os.chmod(target_path, 0o600)
             else:
                 raise _copy_error()
 

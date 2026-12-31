@@ -155,7 +155,9 @@ class IdentitySession:
                 self.completed.add(session)
             elif session and not any(s == session for s, _, _ in self.pending.values()):
                 self.send('Runtime.runIfWaitingForDebugger', {}, session, 'resume')
-        if self.root_ready and self.completed and not self.pending and not self.announced:
+        # Readiness must not depend on a historical completed target: the
+        # initial about:blank may be closed before any target attaches.
+        if self.root_ready and not self.pending and not self.announced:
             self.announced = True
             self.ready()
 

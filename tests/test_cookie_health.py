@@ -108,3 +108,17 @@ def test_profile_directory_cannot_escape_the_store(tmp_path):
         storage=SimpleNamespace(profileDir="../escape"),
     )
     assert cookie_health._firefox_profile_dir(root, profile) is None
+
+
+def test_soonest_expiry_handles_hash_and_percent_in_the_database_path(tmp_path):
+    database = tmp_path / "weird#dir" / "pct%20dir" / "Cookies"
+    database.parent.mkdir(parents=True)
+    connection = sqlite3.connect(database)
+    connection.execute("CREATE TABLE cookies (expires_utc INTEGER NOT NULL)")
+    connection.executemany("INSERT INTO cookies VALUES (?)", [(0,), (13_300_000_000_000_000,)])
+    connection.commit()
+    connection.close()
+
+    stamp = cookies.chrome_time_to_unix(13_300_000_000_000_000)
+    assert cookie_health._soonest_expiry(database, "expires_utc") == iso(stamp)
+

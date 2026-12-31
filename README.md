@@ -45,8 +45,11 @@ a folder your own sync client already keeps up to date.
 
 ## Engine capability differences
 
-The rows below mirror the sidecar capability matrix in `theprivator_sidecar/engines.py`;
-the two must stay in lock-step.
+The six rows below mirror the sidecar capability matrix in `theprivator_sidecar/engines.py`;
+`capability_matrix_rows()` serializes exactly five capability fields (`executable`,
+`launch`, `cookies`, `fingerprint`, `automation`) plus `engine`/`label`, and the
+two must stay in lock-step. Proxy authentication is handled by
+`theprivator_sidecar/proxy_runtime.py` and is not a capability-matrix dimension.
 
 | Surface | Chromium | Firefox |
 | --- | --- | --- |
@@ -56,7 +59,6 @@ the two must stay in lock-step.
 | Cookie store | Chromium schema: `Default/Network/Cookies`, `Default/Cookies` | Mozilla schema: `cookies.sqlite` |
 | Fingerprint injection | Available | Unavailable; identity surfaces stay on the real host values |
 | Automation / CDP endpoint | Available | Unavailable; internal automation and the identity audit are unavailable |
-| Authenticated proxy | Local no-auth SOCKS5 relay bridges upstream credentials | Native authenticated SOCKS5 through profile preferences; no local relay |
 
 ## Profile tools and saved preferences
 
@@ -156,8 +158,8 @@ you already have rather than shipping one. Point it somewhere specific with
 ## Build from source
 
 Requires **Node 22.18+, 24.11+ or 26+** (the Vite+ 1.7 engine range),
-**Python 3.11+**, **Rust 1.77+**, and on Linux the WebKitGTK development
-packages:
+**Python 3.11+**, **Rust 1.95+** (`src-tauri/Cargo.toml` `rust-version`), and on
+Linux the WebKitGTK development packages:
 
 ```bash
 sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
@@ -171,7 +173,12 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirement
 npm run tauri build
 ```
 
-Installers land in `src-tauri/target/release/bundle/`.
+`src-tauri/tauri.conf.json` sets default `bundle.targets` to `["deb", "rpm"]`, so
+a bare `npm run tauri build` produces Linux `.deb`/`.rpm` installers in
+`src-tauri/target/release/bundle/`. For other platforms or the full Linux set,
+pass `--bundles` explicitly: `deb,rpm,appimage` (Linux release),
+`app,dmg` (macOS), or `msi,nsis` (Windows); see
+[release.yml](.github/workflows/release.yml) for the exact matrix.
 
 For distributable Linux builds, use the Ubuntu 22.04 container so newer host
 libraries do not make the bundled Python runtime incompatible with Linux Mint:
@@ -219,7 +226,7 @@ Prerequisites match the CI matrix and `engines.node`:
 | --- | --- | --- |
 | Node.js | 22.18+, 24.11+ or 26+ | `engines.node`: `^22.18 \|\| ^24.11 \|\| >=26`; CI runs Node 24 |
 | Python | 3.11 or 3.12 | sidecar runtime and its test suite; CI matrix is 3.11 / 3.12 |
-| Rust | 1.77+ | only needed to build the Tauri bridge or run `cargo test` |
+| Rust | 1.95+ | `src-tauri/Cargo.toml` `rust-version`; needed to build the Tauri bridge or run `cargo test` |
 | PowerShell | 7.4+ (`pwsh`) | every verify and hook entrypoint; no `.cmd` / `.bat` |
 | Chromium or Chrome | installed by you | the app launches your existing browser |
 
@@ -233,9 +240,9 @@ python -m venv .venv
 npm run verify
 ```
 
-`npm run verify` chains format, lint, stylelint, typecheck, test with coverage,
-dead code, duplication and the docs gate, in that order, as defined in
-`scripts/verify.ps1`. It exits `0` only when every step passes; a failing check
+`npm run verify` chains 10 gates in this order — format, rootwhitelist,
+scriptbaseline, lint, stylelint, typecheck, test with coverage, dead code,
+duplication and the docs gate — as defined in `scripts/verify.ps1`. It exits `0` only when every step passes; a failing check
 is fixed, never bypassed. Coverage gates are 80% statements and 70% branches.
 
 Local host caveats (not CI conditions):
@@ -244,8 +251,9 @@ Local host caveats (not CI conditions):
   `PYTHON` environment variable, falling back to `python3`. On Windows, point
   it at the venv before verifying: `$env:PYTHON = ".venv\Scripts\python.exe"`.
 - On the development host used for this lane, the bundled npm 12.2.2 crashes
-  at startup and cannot populate `node_modules`; use npm 11.x instead (this
-  lane vendors npm 11.21.3 under `tools/`). The lockfile is an npm-generated
+  at startup and cannot populate `node_modules`; use a working npm 11.x from
+  your Node installation (there is no vendored npm under `tools/`, which only
+  holds `check-governance.py`). The lockfile is an npm-generated
   `package-lock.json`, and `npm ci` is the only installer on this path.
 
 ## Opening a pull request（提 PR）
@@ -314,7 +322,7 @@ Run from the repository root; each command must exit `0`.
 
 ```bash
 npm ci               # lockfile is the only source of truth
-npm run verify       # format, lint, stylelint, typecheck, test+coverage, deadcode, dupes
+npm run verify       # 10 gates: format, rootwhitelist, scriptbaseline, lint, stylelint, typecheck, test+coverage, deadcode, dupes, docs
 npm run build        # production frontend build
 npm run test:e2e     # Playwright web-shell smoke against the dev server (host Chrome)
 ```
@@ -331,12 +339,15 @@ single `exec pwsh` lines — no gate logic lives in shell or in `package.json`.
 | Gate | Command | Fails when |
 | --- | --- | --- |
 | Format | `npm run format:check` | any file under `src`, `tests`, `scripts` differs from oxfmt |
+| Root whitelist | `npm run rootwhitelist` | a tracked root-level path is absent from the `Top-level layout` table |
+| Script baseline | `npm run scriptbaseline` | `.cmd`/`.bat` files, forbidden shell hosts or `pwsh -File` entry violations exist |
 | Lint | `npm run lint` | oxlint reports a warning or error (`--deny-warnings`) |
 | Style | `npm run stylelint` | a hex colour, `!important` or nesting depth rule is broken |
 | Types | `npm run typecheck` | `tsc --noEmit` finds an error |
 | Tests | `npm test` | a test fails or coverage drops below 80% statements / 70% branches |
 | Dead code | `npm run deadcode` | knip finds an unused file, export, type or dependency |
 | Duplication | `npm run dupes` | jscpd finds more than 3% duplicated lines |
+| Docs | `npm run docs` | markdownlint, link checks or codeblock extraction fail |
 
 ### Known limits
 

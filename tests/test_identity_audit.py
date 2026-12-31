@@ -167,8 +167,8 @@ def test_build_audit_plan_normalizes_identity_and_returns_safe_expected_rows(tmp
         {
             "surface": "canvas",
             "label": "Canvas",
-            "expected": "Stable per-profile altered signature from configured noise.",
-            "guidance": "Do not compare against a known hash; check that repeated visits with this profile remain stable.",
+            "expected": "Deterministic stable per-profile altered signature from an offscreen noise copy.",
+            "guidance": "Do not compare against a known hash; check that repeated exports with this profile remain stable and leave visible canvas pixels unchanged.",
         }
     ]
     assert list(tmp_path.rglob("*")) == []

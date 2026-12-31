@@ -17,6 +17,7 @@ from typing import Any, Mapping, Optional
 
 from ..profiles import utc_now_iso
 from ..protocol import SidecarError
+from .folder_store import restrict_owner_only
 
 SYNC_STATE_INVALID = "SYNC_STATE_INVALID"
 
@@ -141,7 +142,7 @@ def write_state(store_root: Path | str, state: SyncState) -> None:
             os.fsync(stream.fileno())
         # Owner-only: it records the sync folder path and the device label the
         # user chose, neither of which other accounts on the machine need.
-        os.chmod(temporary_path, STATE_FILE_MODE)
+        restrict_owner_only(temporary_path, STATE_FILE_MODE)
         os.replace(temporary_path, path)
     except OSError as error:
         temporary_path.unlink(missing_ok=True)

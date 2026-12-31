@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   configureSync,
@@ -28,15 +28,29 @@ export function SyncSettings() {
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const sequenceRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sequenceRef.current += 1;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
+    const sequence = ++sequenceRef.current;
     try {
       const snapshot = await getSyncStatus();
+      if (!mountedRef.current || sequenceRef.current !== sequence) return;
       setStatus(snapshot);
       setLabel((current) => (current === "" ? snapshot.deviceLabel : current));
       setError(null);
     } catch (caught) {
-      setError(normalizeSidecarError(caught).message);
+      if (mountedRef.current && sequenceRef.current === sequence) {
+        setError(normalizeSidecarError(caught).message);
+      }
     }
   }, []);
 
@@ -98,6 +112,7 @@ export function SyncSettings() {
       const result = await runSync();
       setLastRun(result);
       setStatus(result.status);
+      setPlan(null);
     });
 
   // The heading renders before the status arrives on purpose: a page that shows

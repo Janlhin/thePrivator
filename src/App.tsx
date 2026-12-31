@@ -80,16 +80,19 @@ export function App() {
   useDocumentLanguage();
   const route = useRoute();
   const navigate = useNavigate();
-  const [diskUsage, setDiskUsage] = useState(t("Measuring…"));
+  // Store the measurement itself, not a translated string: deriving the label
+  // on render lets a language switch update "Measuring…" / "Unavailable" too.
+  type DiskUsage = { bytes: number; incomplete: boolean } | "measuring" | "unavailable";
+  const [diskUsageState, setDiskUsageState] = useState<DiskUsage>("measuring");
   useEffect(() => {
     let cancelled = false;
     let timer: number;
     async function refreshDisk() {
       try {
         const usage = await getStorageUsage();
-        if (!cancelled) setDiskUsage(`${usage.incomplete ? "≥ " : ""}${formatBytes(usage.bytes)}`);
+        if (!cancelled) setDiskUsageState({ bytes: usage.bytes, incomplete: usage.incomplete });
       } catch {
-        if (!cancelled) setDiskUsage(t("Unavailable"));
+        if (!cancelled) setDiskUsageState("unavailable");
       }
       if (!cancelled) timer = window.setTimeout(() => void refreshDisk(), 60_000);
     }
@@ -98,7 +101,13 @@ export function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [t]);
+  }, []);
+  const diskUsage =
+    diskUsageState === "measuring"
+      ? t("Measuring…")
+      : diskUsageState === "unavailable"
+        ? t("Unavailable")
+        : `${diskUsageState.incomplete ? "≥ " : ""}${formatBytes(diskUsageState.bytes)}`;
   const [search, setSearch] = useState("");
   const preferences = usePreferences();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(preferences?.preferences.sidebarCollapsed ?? false);

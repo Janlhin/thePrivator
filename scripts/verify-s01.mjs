@@ -4,8 +4,20 @@ import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SIDECAR_NAME = "theprivator-sidecar";
 const SIDECAR_EXTERNAL_BIN = "binaries/theprivator-sidecar";
+// Keep this list verbatim in sync with src-tauri/capabilities/default.json.
+// shell:allow-spawn was removed from the capability when the sidecar IPC was
+// locked down; the gate must fail if it ever reappears.
+const FIXED_CAPABILITY_PERMISSION_IDS = Object.freeze([
+  "core:default",
+  "core:window:default",
+  "core:window:allow-start-dragging",
+  "core:window:allow-minimize",
+  "core:window:allow-toggle-maximize",
+  "core:window:allow-close",
+  "dialog:allow-open",
+  "dialog:allow-save",
+]);
 const EXTENSION = process.platform === "win32" ? ".exe" : "";
 const PACKAGE_ARTIFACT_EXTENSIONS = new Set([
   ".AppImage",
@@ -18,6 +30,22 @@ const PACKAGE_ARTIFACT_EXTENSIONS = new Set([
   ".exe",
 ]);
 const STEP_RESULTS = [];
+let SIDECAR_BUILD_STARTED_AT = 0;
+
+function newestSourceMtime(paths, newest = 0) {
+  for (const path of paths) {
+    if (!existsSync(path)) continue;
+    const stats = statSync(path);
+    if (stats.isDirectory()) {
+      for (const entry of readdirSync(path)) {
+        newest = newestSourceMtime([join(path, entry)], newest);
+      }
+    } else if (stats.isFile()) {
+      newest = Math.max(newest, stats.mtimeMs);
+    }
+  }
+  return newest;
+}
 
 class VerifyFailure extends Error {
   constructor(message, details) {
@@ -42,7 +70,7 @@ function commandName(command, args) {
 }
 
 function executable(command) {
-  return process.platform === "win32" && ["npm", "cargo", "rustc"].includes(command) ? `${command}.cmd` : command;
+  return command;
 }
 
 function normalizeOutput(value) {
@@ -160,10 +188,8 @@ function assertTauriConfig() {
     assert(Array.isArray(bundleTargets), "Linux S01 packaging must name explicit current-OS bundle targets.");
     assert(bundleTargets.includes("deb"), "Linux S01 packaging must include the deb target.");
     assert(bundleTargets.includes("rpm"), "Linux S01 packaging must include the rpm target.");
-    assert(
-      !bundleTargets.includes("appimage"),
-      "Linux S01 packaging excludes appimage until linuxdeploy is reliable in this environment.",
-    );
+    // AppImage is added by release.yml / scripts/linux/build.sh via `--bundles
+    // deb,rpm,appimage`; the default config targets may omit it.
   }
   assert(
     String(tauriConfig.build?.beforeDevCommand ?? "").includes("sidecar:build"),
@@ -186,30 +212,48 @@ function assertTauriConfig() {
     iconDimensions,
   );
 
-  const shellPermission = capability.permissions?.find(
-    (permission) => typeof permission === "object" && permission.identifier === "shell:allow-spawn",
+  const permissionIds = (capability.permissions ?? []).map(
+    (permission) => (typeof permission === "string" ? permission : permission?.identifier),
   );
-  assert(shellPermission, "Default Tauri capability must grant shell:allow-spawn for the sidecar.");
-  const allowedSidecar = shellPermission.allow?.some(
-    (entry) => entry?.name === SIDECAR_EXTERNAL_BIN && entry?.sidecar === true,
+  assert(
+    !permissionIds.includes("shell:allow-spawn"),
+    "Default Tauri capability must not grant shell:allow-spawn; the sidecar IPC no longer uses it.",
+    permissionIds,
   );
-  assert(allowedSidecar, `Default Tauri capability must allow ${SIDECAR_EXTERNAL_BIN} as a sidecar.`);
+  assert(
+    JSON.stringify([...permissionIds].sort()) ===
+      JSON.stringify([...FIXED_CAPABILITY_PERMISSION_IDS].sort()),
+    "Default Tauri capability permissions must exactly match the fixed core/window/dialog set.",
+    { permissions: [...permissionIds].sort(), expected: [...FIXED_CAPABILITY_PERMISSION_IDS].sort() },
+  );
 
   return { externalBin: SIDECAR_EXTERNAL_BIN, icon: "icons/icon.png", targets: tauriConfig.bundle?.targets };
 }
 
 function assertTargetBinary() {
   const targetTriple = readTargetTriple();
-  const binaryPath = join(ROOT_DIR, "src-tauri", "binaries", `${SIDECAR_NAME}-${targetTriple}${EXTENSION}`);
+  const tauriConfig = readJson(join(ROOT_DIR, "src-tauri", "tauri.conf.json"));
+  const externalBin = tauriConfig.bundle?.externalBin ?? [];
+  assert(externalBin.includes(SIDECAR_EXTERNAL_BIN), `bundle.externalBin must include ${SIDECAR_EXTERNAL_BIN}.`);
+  const configuredName = basename(SIDECAR_EXTERNAL_BIN);
+  const expectedName = `${configuredName}-${targetTriple}${EXTENSION}`;
+  const binaryPath = join(ROOT_DIR, "src-tauri", "binaries", expectedName);
 
   assert(existsSync(binaryPath), `Missing target-triple sidecar binary ${relative(ROOT_DIR, binaryPath)}.`);
+  const discovered = readdirSync(join(ROOT_DIR, "src-tauri", "binaries"));
   assert(
-    basename(binaryPath) === `${SIDECAR_NAME}-${targetTriple}${EXTENSION}`,
-    "Target sidecar binary name does not match the host triple.",
+    discovered.includes(expectedName),
+    `Target sidecar binary name does not match externalBin '${SIDECAR_EXTERNAL_BIN}' and host triple '${targetTriple}'.`,
+    discovered,
   );
 
   const stats = statSync(binaryPath);
   assert(stats.isFile(), "Target sidecar path is not a file.", relative(ROOT_DIR, binaryPath));
+  assert(
+    SIDECAR_BUILD_STARTED_AT > 0 && stats.mtimeMs >= SIDECAR_BUILD_STARTED_AT - 1000,
+    "Target sidecar binary is stale: it predates the current sidecar:build window.",
+    { binary: relative(ROOT_DIR, binaryPath), mtimeMs: stats.mtimeMs, builtAfterMs: SIDECAR_BUILD_STARTED_AT },
+  );
 
   if (process.platform !== "win32") {
     assert(
@@ -223,6 +267,7 @@ function assertTargetBinary() {
     binary: relative(ROOT_DIR, binaryPath),
     targetTriple,
     executableChecked: process.platform !== "win32",
+    fresh: true,
   };
 }
 
@@ -256,32 +301,45 @@ function walkArtifacts(path, artifacts) {
 }
 
 function assertPackageArtifacts() {
-  const candidates = [];
-  walkArtifacts(join(ROOT_DIR, "src-tauri", "target", "release", "bundle"), candidates);
+  const bundleDir = join(ROOT_DIR, "src-tauri", "target", "release", "bundle");
+  const bundleArtifacts = [];
+  walkArtifacts(bundleDir, bundleArtifacts);
 
-  const releaseBinary = join(
-    ROOT_DIR,
-    "src-tauri",
-    "target",
-    "release",
-    process.platform === "win32" ? "theprivator.exe" : "theprivator",
-  );
-  if (existsSync(releaseBinary) && statSync(releaseBinary).isFile()) {
-    candidates.push(releaseBinary);
-  }
-
+  const requiredExtensions =
+    process.platform === "linux" ? [".deb", ".rpm"] : process.platform === "darwin" ? [".dmg"] : [".msi", ".nsis.zip"];
+  const missing = requiredExtensions.filter((extension) => !bundleArtifacts.some((path) => path.endsWith(extension)));
   assert(
-    candidates.length > 0,
-    "No current-OS Tauri bundle or release artifact was found after tauri build.",
-    "Run npm run tauri build first and inspect the Tauri build output.",
+    missing.length === 0,
+    `Missing current-OS Tauri bundle targets: ${missing.join(", ")}.`,
+    "Run npm run tauri build (or the platform release build) first and inspect the Tauri bundle output.",
   );
 
-  return { artifacts: candidates.map((path) => relative(ROOT_DIR, path)).slice(0, 10) };
+  const threshold =
+    Number(process.env.THEPRIVATOR_BUILD_STARTED_AT) ||
+    newestSourceMtime([
+      join(ROOT_DIR, "package.json"),
+      join(ROOT_DIR, "src"),
+      join(ROOT_DIR, "src-tauri", "src"),
+      join(ROOT_DIR, "src-tauri", "tauri.conf.json"),
+      join(ROOT_DIR, "theprivator_sidecar"),
+    ]) - 1000;
+  const stale = bundleArtifacts.filter((path) => statSync(path).mtimeMs < threshold);
+  assert(
+    stale.length === 0,
+    "Stale Tauri bundle artifacts found; rebuild before verifying packages.",
+    stale.map((path) => relative(ROOT_DIR, path)),
+  );
+
+  return {
+    artifacts: bundleArtifacts.map((path) => relative(ROOT_DIR, path)).slice(0, 10),
+    freshSinceMs: threshold,
+  };
 }
 
 function runDefaultVerification() {
-  runCommand("node-tests", "npm", ["test", "--", "--run"], 120_000);
+  runCommand("node-tests", process.execPath, ["node_modules/vitest/vitest.mjs", "run"], 120_000);
   runCommand("frontend-build", "npm", ["run", "build"], 120_000);
+  SIDECAR_BUILD_STARTED_AT = Date.now();
   runCommand("sidecar-build", "npm", ["run", "sidecar:build"], 300_000);
   runStep("tauri-sidecar-config", assertTauriConfig);
   runStep("target-binary", assertTargetBinary);

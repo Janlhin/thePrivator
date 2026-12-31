@@ -15,6 +15,8 @@ import pytest
 
 from theprivator_sidecar.main import dispatch
 from theprivator_sidecar.profiles import ProfileStore
+from theprivator_sidecar.sync.folder_store import FolderRemoteStore
+from theprivator_sidecar.sync.remote import RemoteHealth
 from theprivator_sidecar.protocol import SidecarError, SidecarRequest
 
 
@@ -345,3 +347,166 @@ class TestResponsesStayInsideTheRedactionPerimeter:
         body = json.dumps([call("sync.status", first), call("sync.run", first)])
 
         assert platform.node() not in body
+
+
+class TestP0AndP1Regressions:
+    """Data-loss and state-corruption scenarios reproduced end to end."""
+
+    def test_prepare_refuses_to_overwrite_a_diverged_local_profile(self, two_devices):
+        """Issue #69: prepare must not pull over locally changed data nor
+        advance base past the conflict."""
+        from theprivator_sidecar import chromium
+
+        shared, first, second = two_devices
+        enable(first, shared, "Laptop A")
+        created = ProfileStore(first).create("Banking")["profile"]
+        call("sync.run", first)
+        enable(second, shared, "Desktop B")
+        call("sync.run", second)
+
+        local_dir = Path(chromium.resolve_user_data_path(second, ProfileStore(second).get(created["id"])))
+        local_dir.mkdir(parents=True, exist_ok=True)
+        (local_dir / "Preferences").write_text("B local session", encoding="utf-8")
+        ProfileStore(second).update(created["id"], "Renamed on B")
+
+        ProfileStore(first).update(created["id"], "Renamed on A")
+        call("sync.run", first)
+        ProfileStore(second).update(created["id"], "Renamed on B again")
+
+        with pytest.raises(SidecarError) as caught:
+            call("sync.prepare", second, profileId=created["id"])
+
+        assert caught.value.code == "SYNC_CONFLICT_UNRESOLVED"
+        assert ProfileStore(second).get(created["id"]).name == "Renamed on B again"
+        assert (local_dir / "Preferences").read_text(encoding="utf-8") == "B local session"
+        assert [entry["action"] for entry in call("sync.plan", second)["plans"]] == ["conflict"]
+
+    def test_a_remote_trashed_pull_moves_local_profile_to_trash(self, two_devices):
+        """Issue #109: trashed remote metadata must land locally and leave
+        local revision aligned with base so no permanent conflict remains."""
+        shared, first, second = two_devices
+        enable(first, shared, "Laptop A")
+        created = ProfileStore(first).create("Banking")["profile"]
+        call("sync.run", first)
+        enable(second, shared, "Desktop B")
+        call("sync.run", second)
+
+        ProfileStore(first).delete(created["id"])
+        call("sync.run", first)
+        second_run = call("sync.run", second)
+
+        assert [entry["action"] for entry in second_run["applied"]] == ["updated"]
+        assert [p["id"] for p in ProfileStore(second).list_trash()["profiles"]] == [created["id"]]
+        assert ProfileStore(second).list()["profiles"] == []
+        assert call("sync.plan", second)["plans"] == []
+
+    def test_keep_both_clears_the_original_conflict(self, two_devices):
+        """Issue #137: resolving with keepBoth must not re-report the same
+        conflict on the next plan/run."""
+        shared, first, second = two_devices
+        enable(first, shared, "Laptop A")
+        created = ProfileStore(first).create("Banking")["profile"]
+        call("sync.run", first)
+        enable(second, shared, "Desktop B")
+        call("sync.run", second)
+        ProfileStore(first).update(created["id"], "Renamed on A")
+        call("sync.run", first)
+        ProfileStore(second).update(created["id"], "Renamed on B")
+        call("sync.run", second)
+
+        call("sync.resolve", second, profileId=created["id"], resolution="keepBoth")
+
+        assert len(ProfileStore(second).list()["profiles"]) == 2
+        assert call("sync.run", second)["conflicts"] == []
+
+    def test_prepare_rejects_a_payload_key_pointing_at_another_profile(self, two_devices):
+        """Issue #115: a tampered shared meta.json must not let P pull Q's bytes."""
+        from theprivator_sidecar.sync.engine import meta_key
+
+        shared, first, second = two_devices
+        enable(first, shared, "Laptop A")
+        p = ProfileStore(first).create("Profile P")["profile"]
+        q = ProfileStore(first).create("Profile Q")["profile"]
+        call("sync.run", first)
+        enable(second, shared, "Desktop B")
+        call("sync.run", second)
+
+        folder = FolderRemoteStore(shared)
+        q_meta = folder.get(meta_key(q["id"]))
+        q_payload_key = json.loads(q_meta)["payloadKey"]
+        p_meta_path = shared / meta_key(p["id"])
+        poisoned = json.loads(p_meta_path.read_text(encoding="utf-8"))
+        poisoned["payloadKey"] = q_payload_key
+        poisoned["revision"] += 1
+        current_etag = next(
+            entry.etag for entry in folder.list("profiles") if entry.key == meta_key(p["id"])
+        )
+        folder.put(meta_key(p["id"]), json.dumps(poisoned).encode("utf-8"), expected_etag=current_etag)
+
+        result = call("sync.prepare", second, profileId=p["id"])
+        assert result["prepared"] is False
+        assert ProfileStore(second).get(q["id"]).name == "Profile Q"
+        assert ProfileStore(second).get(p["id"]).name == "Profile P"
+
+        from theprivator_sidecar.sync.engine import open_engine
+        eng, _ = open_engine(str(second))
+        with pytest.raises(SidecarError) as caught:
+            eng.fetch_payload(q_payload_key, expected_profile_id=p["id"])
+        assert caught.value.code == "SYNC_METADATA_INVALID"
+
+    def test_a_read_only_remote_fails_run_instead_of_claiming_writable(self, two_devices, monkeypatch):
+        """Issue #113: never report writable:true when the folder cannot be written."""
+        from theprivator_sidecar.sync import commands
+
+        shared, first, _ = two_devices
+        enable(first, shared, "Laptop A")
+        created = ProfileStore(first).create("Banking")["profile"]
+
+        monkeypatch.setattr(
+            FolderRemoteStore,
+            "health",
+            lambda self: RemoteHealth(True, False, "The sync folder is not writable."),
+        )
+
+        with pytest.raises(SidecarError) as caught:
+            call("sync.run", first)
+
+        assert caught.value.code == "SYNC_REMOTE_UNAVAILABLE"
+        assert call("sync.status", first)["writable"] is False
+        assert not (shared / "profiles").exists()
+
+    def test_sync_run_holds_the_authoritative_lock_that_force_release_can_take_over(self, two_devices, monkeypatch):
+        """Issue #110: the lock file must be written by the command path."""
+        import threading
+        from theprivator_sidecar.sync import commands
+
+        shared, first, second = two_devices
+        enable(first, shared, "Laptop A")
+        created = ProfileStore(first).create("Banking")["profile"]
+        enable(second, shared, "Desktop B")
+
+        entered = threading.Event()
+        proceed = threading.Event()
+        real_perform = commands._perform
+
+        def blocking_perform(*args, **kwargs):
+            entered.set()
+            assert proceed.wait(5), "the sync run did not reach _perform"
+            return real_perform(*args, **kwargs)
+
+        monkeypatch.setattr(commands, "_perform", blocking_perform)
+        runner = threading.Thread(target=lambda: call("sync.run", first))
+        runner.start()
+        try:
+            assert entered.wait(5)
+            with pytest.raises(SidecarError) as caught:
+                call("sync.lock.forceRelease", second, profileId=created["id"], confirmDeviceLabel="wrong")
+            assert caught.value.code == "SYNC_LOCK_STALE"
+            result = call("sync.lock.forceRelease", second, profileId=created["id"], confirmDeviceLabel="Laptop A")
+            assert result == {"released": True, "previousHolder": "Laptop A"}
+        finally:
+            proceed.set()
+            runner.join(10)
+
+        assert runner.is_alive() is False
+        assert call("sync.lock.forceRelease", second, profileId=created["id"], confirmDeviceLabel="anything")["released"] is False

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   copyAutomationApiToken,
@@ -26,13 +26,28 @@ export function AutomationPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copyNote, setCopyNote] = useState<string | null>(null);
+  const sequenceRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sequenceRef.current += 1;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
+    const sequence = ++sequenceRef.current;
     try {
-      setStatus(await getAutomationApiStatus());
+      const snapshot = await getAutomationApiStatus();
+      if (!mountedRef.current || sequenceRef.current !== sequence) return;
+      setStatus(snapshot);
       setError(null);
     } catch (caught) {
-      setError(normalizeSidecarError(caught).message);
+      if (mountedRef.current && sequenceRef.current === sequence) {
+        setError(normalizeSidecarError(caught).message);
+      }
     }
   }, []);
 
@@ -44,16 +59,21 @@ export function AutomationPage() {
   }, [refresh]);
 
   const act = useCallback((label: string, work: () => Promise<AutomationApiStatusResult>) => {
+    const sequence = ++sequenceRef.current;
     setBusy(label);
     setError(null);
     setCopyNote(null);
     void (async () => {
       try {
-        setStatus(await work());
+        const snapshot = await work();
+        if (!mountedRef.current || sequenceRef.current !== sequence) return;
+        setStatus(snapshot);
       } catch (caught) {
-        setError(normalizeSidecarError(caught).message);
+        if (mountedRef.current && sequenceRef.current === sequence) {
+          setError(normalizeSidecarError(caught).message);
+        }
       } finally {
-        setBusy(null);
+        if (mountedRef.current && sequenceRef.current === sequence) setBusy(null);
       }
     })();
   }, []);

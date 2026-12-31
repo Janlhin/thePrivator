@@ -1216,19 +1216,19 @@ def test_profiles_duplicate_invalid_not_found_and_corrupt_store_use_typed_error_
     [
         {"id": "missing-store", "method": "profiles.list", "params": {}},
         {"id": "bad-store", "method": "profiles.list", "params": {"storeRoot": 42}},
-        {"id": "missing-name", "method": "profiles.create", "params": {"storeRoot": "root"}},
-        {"id": "missing-id", "method": "profiles.delete", "params": {"storeRoot": "root"}},
+        {"id": "missing-name", "method": "profiles.create", "params": {"storeRoot": "__CONTRACT_ROOT__"}},
+        {"id": "missing-id", "method": "profiles.delete", "params": {"storeRoot": "__CONTRACT_ROOT__"}},
         {"id": "chromium-missing-store", "method": "chromium.status", "params": {}},
         {"id": "chromium-bad-store", "method": "chromium.status", "params": {"storeRoot": 42}},
         {
             "id": "chromium-missing-profile",
             "method": "chromium.launch",
-            "params": {"storeRoot": "root"},
+            "params": {"storeRoot": "__CONTRACT_ROOT__"},
         },
         {
             "id": "chromium-blank-profile",
             "method": "chromium.stop",
-            "params": {"storeRoot": "root", "profileId": "   "},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "profileId": "   "},
         },
         {
             "id": "identity-apply-missing-store",
@@ -1243,22 +1243,22 @@ def test_profiles_duplicate_invalid_not_found_and_corrupt_store_use_typed_error_
         {
             "id": "identity-apply-missing-profile",
             "method": "profiles.identity.applyPreset",
-            "params": {"storeRoot": "root", "presetId": "windows-10-chrome-120"},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "presetId": "windows-10-chrome-120"},
         },
         {
             "id": "identity-apply-blank-profile",
             "method": "profiles.identity.applyPreset",
-            "params": {"storeRoot": "root", "profileId": "   ", "presetId": "windows-10-chrome-120"},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "profileId": "   ", "presetId": "windows-10-chrome-120"},
         },
         {
             "id": "identity-apply-missing-preset",
             "method": "profiles.identity.applyPreset",
-            "params": {"storeRoot": "root", "profileId": "profile-id"},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "profileId": "profile-id"},
         },
         {
             "id": "identity-apply-bad-preset",
             "method": "profiles.identity.applyPreset",
-            "params": {"storeRoot": "root", "profileId": "profile-id", "presetId": 42},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "profileId": "profile-id", "presetId": 42},
         },
         {
             "id": "identity-update-missing-store",
@@ -1268,7 +1268,7 @@ def test_profiles_duplicate_invalid_not_found_and_corrupt_store_use_typed_error_
         {
             "id": "identity-update-missing-profile",
             "method": "profiles.identity.update",
-            "params": {"storeRoot": "root", "identity": DEFAULT_REAL_IDENTITY},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "identity": DEFAULT_REAL_IDENTITY},
         },
         {
             "id": "proxy-update-missing-store",
@@ -1283,12 +1283,12 @@ def test_profiles_duplicate_invalid_not_found_and_corrupt_store_use_typed_error_
         {
             "id": "proxy-update-missing-profile",
             "method": "profiles.proxy.update",
-            "params": {"storeRoot": "root", "proxy": {"proxyVersion": 1, "mode": "direct"}},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "proxy": {"proxyVersion": 1, "mode": "direct"}},
         },
         {
             "id": "proxy-update-blank-profile",
             "method": "profiles.proxy.update",
-            "params": {"storeRoot": "root", "profileId": "   ", "proxy": {"proxyVersion": 1, "mode": "direct"}},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "profileId": "   ", "proxy": {"proxyVersion": 1, "mode": "direct"}},
         },
         {
             "id": "audit-plan-missing-store",
@@ -1298,17 +1298,17 @@ def test_profiles_duplicate_invalid_not_found_and_corrupt_store_use_typed_error_
         {
             "id": "audit-plan-blank-profile",
             "method": "identity.audit.plan",
-            "params": {"storeRoot": "root", "profileId": "   "},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "profileId": "   "},
         },
         {
             "id": "audit-open-missing-page",
             "method": "identity.audit.open",
-            "params": {"storeRoot": "root", "profileId": "profile-id"},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "profileId": "profile-id"},
         },
         {
             "id": "audit-open-bad-page",
             "method": "identity.audit.open",
-            "params": {"storeRoot": "root", "profileId": "profile-id", "pageId": 42},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "profileId": "profile-id", "pageId": 42},
         },
         {
             "id": "audit-collect-missing-store",
@@ -1318,11 +1318,14 @@ def test_profiles_duplicate_invalid_not_found_and_corrupt_store_use_typed_error_
         {
             "id": "audit-collect-blank-profile",
             "method": "identity.audit.collect",
-            "params": {"storeRoot": "root", "profileId": "   "},
+            "params": {"storeRoot": "__CONTRACT_ROOT__", "profileId": "   "},
         },
     ],
 )
-def test_profiles_malformed_params_return_invalid_request(payload):
+def test_profiles_malformed_params_return_invalid_request(payload, tmp_path):
+    # Keep contract fixtures out of the repository working tree.
+    if isinstance(payload.get("params"), dict) and payload["params"].get("storeRoot") == "__CONTRACT_ROOT__":
+        payload = {**payload, "params": {**payload["params"], "storeRoot": str(tmp_path / "root")}}
     proc = run_sidecar(request_line(payload))
 
     response = parse_ndjson(proc.stdout)[0]
@@ -2205,3 +2208,68 @@ def test_no_source_file_is_hidden_from_git_by_an_ignore_rule():
     ignored = [line for line in result.stdout.splitlines() if line.strip()]
 
     assert ignored == [], f"these source files are invisible to git: {ignored[:10]}"
+
+
+def _strict_json_loads(line):
+    def reject(token):
+        raise ValueError(token)
+    return json.loads(line, parse_constant=reject)
+
+
+@pytest.mark.parametrize(
+    "raw_line",
+    [
+        '{"id": NaN, "method": "health.status"}\n',
+        '{"id": Infinity, "method": "health.status"}\n',
+        '{"id": "x", "method": "health.status", "params": {"value": -Infinity}}\n',
+    ],
+)
+def test_ndjson_rejects_non_finite_json_constants(raw_line):
+    """Issue #116: NaN/Infinity must never reach strict JSON consumers."""
+    proc = run_sidecar(raw_line)
+
+    assert proc.returncode == 0
+    responses = [_strict_json_loads(line) for line in proc.stdout.splitlines()]
+    assert len(responses) == 1
+    assert responses[0]["ok"] is False
+    assert responses[0]["error"]["code"] == "INVALID_REQUEST"
+    for line in proc.stderr.splitlines():
+        _strict_json_loads(line)
+
+
+def test_stderr_diagnostics_redact_path_like_request_id_and_method():
+    """Issue #139: stderr must apply the same marker filter as persisted logs."""
+    proc = run_sidecar(
+        '{"id": "C:/Users/secret-path-should-not-leak", "method": "unknown.command"}\n'
+    )
+
+    diagnostics = parse_ndjson(proc.stderr)
+    assert diagnostics[0]["requestId"] == "<redacted>"
+    assert "secret-path-should-not-leak" not in proc.stderr
+    _strict_json_loads(proc.stdout.strip())
+
+
+def test_purge_profile_reports_a_failed_data_removal(tmp_path, monkeypatch):
+    """Issue #141: ignore_errors=True used to report a successful purge while
+    the trashed profile's browsing data was still on disk."""
+    from theprivator_sidecar import main, profiles
+    from theprivator_sidecar.protocol import PROFILE_DELETE_FAILED, SidecarError
+
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    profile = profiles.ProfileStore(store_root).create("To Purge")["profile"]
+    profiles.ProfileStore(store_root).delete(profile["id"])
+
+    real_rmtree = main.shutil.rmtree
+
+    def failing_rmtree(path, *args, **kwargs):
+        if "profile-store" in str(path):
+            raise OSError(13, "Permission denied")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(main.shutil, "rmtree", failing_rmtree)
+    with pytest.raises(SidecarError) as caught:
+        main.purge_profile(str(store_root), profile["id"])
+
+    assert caught.value.code == PROFILE_DELETE_FAILED
+    assert [p["id"] for p in profiles.ProfileStore(store_root).list_trash()["profiles"]] == [profile["id"]]

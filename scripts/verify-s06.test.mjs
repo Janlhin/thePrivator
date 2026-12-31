@@ -247,15 +247,6 @@ function seedTauriGuardrails(root, capabilityOverrides = {}) {
       "core:window:allow-close",
       "dialog:allow-open",
       "dialog:allow-save",
-      {
-        identifier: "shell:allow-spawn",
-        allow: [
-          {
-            name: "binaries/theprivator-sidecar",
-            sidecar: true,
-          },
-        ],
-      },
       ...(capabilityOverrides.permissions ?? []),
     ],
   });
@@ -459,7 +450,6 @@ describe("verify-s06 guard helpers", () => {
         "core:window:allow-close",
         "dialog:allow-open",
         "dialog:allow-save",
-        "shell:allow-spawn",
       ],
     });
 
@@ -475,18 +465,19 @@ describe("verify-s06 guard helpers", () => {
       expect(() => assertTauriGuardrails({ rootDir: root, platform: "linux" })).toThrow(/widened/i);
     }
 
+    // shell:allow-spawn was removed from the shipped capability entirely; even
+    // a correctly scoped object must fail the guardrail now.
     seedTauriGuardrails(root, {
       permissions: [
         {
           identifier: "shell:allow-spawn",
-          allow: [
-            { name: "binaries/theprivator-sidecar", sidecar: true },
-            { name: "sh", sidecar: false },
-          ],
+          allow: [{ name: "binaries/theprivator-sidecar", sidecar: true }],
         },
       ],
     });
-    expect(() => assertTauriGuardrails({ rootDir: root, platform: "linux" })).toThrow(/widened/i);
+    expect(() => assertTauriGuardrails({ rootDir: root, platform: "linux" })).toThrow(
+      /shell:allow-spawn/i,
+    );
 
     seedTauriGuardrails(root, { decorations: true });
     expect(() => assertTauriGuardrails({ rootDir: root, platform: "linux" })).toThrow(/frameless|decorations/i);
@@ -1178,7 +1169,8 @@ describe("verify-s06 guard helpers", () => {
 
   it("rejects stale SOCKS proof state before accepting a fresh HTTP saved-proxy result", () => {
     const staleSocksState = describeSavedProxyProofUiState({
-      visibleText: "Saved proxy proof bridge error PROXY_SOCKS_AUTH_UNSUPPORTED SOCKS proxy credentials cannot be used",
+      visibleText:
+        "Saved proxy proof bridge error PROXY_SOCKS_AUTH_UNSUPPORTED SOCKS4 proxy credentials cannot be used for Chromium proxy launch.",
       phase: "recoverable-error · Saved proxy proof bridge error",
       request: "bridge-socks-negative",
       previousRequest: "bridge-socks-negative",
@@ -1193,7 +1185,7 @@ describe("verify-s06 guard helpers", () => {
       assertCurrentHttpSavedProxyProofUiState(
         {
           visibleText:
-            "Saved proxy proof bridge error PROXY_SOCKS_AUTH_UNSUPPORTED SOCKS proxy credentials cannot be used",
+            "Saved proxy proof bridge error PROXY_SOCKS_AUTH_UNSUPPORTED SOCKS4 proxy credentials cannot be used for Chromium proxy launch.",
           phase: "recoverable-error · Saved proxy proof bridge error",
           request: "bridge-socks-negative",
         },

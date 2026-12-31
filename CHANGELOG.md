@@ -38,7 +38,7 @@ Toolchain refresh, a limited Firefox engine, and the cookie-expiry column.
 
 ### Verified
 
-- `npm run verify` passes: 1101 tests, 16 markdown files.
+- `npm run verify` passes: 1101 tests, 16 markdown files (3.3.0 release-time snapshot; the current `scripts/docs-verify.mjs` gate covers 17 tracked markdown files, excluding `CHANGELOG.md`).
 - `pytest tests` passes 1061 tests; the 9 local failures are Windows symlink privileges (`WinError 1314`) and do not reproduce on the Linux CI runner.
 - `cargo test --lib` passes 109 tests.
 

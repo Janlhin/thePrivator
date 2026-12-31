@@ -4,6 +4,7 @@ import asyncio
 from contextlib import contextmanager
 import io
 import json
+import threading
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -2092,3 +2093,159 @@ def test_main_dispatches_explicit_automation_api_mode(monkeypatch):
 
     assert sidecar_main.main(["automation-api"]) == 17
     assert calls
+
+
+class TestP1HardeningRegressions:
+    def test_lease_create_rejects_oversized_and_non_json_bodies(self, tmp_path, monkeypatch):
+        """Issue #111: bound both declared and streamed body size and require JSON."""
+        config = make_config(tmp_path)
+        profile = ProfileStore(config.store_root).create("Body Limit")["profile"]
+        calls = []
+
+        def launch_profile(store_root, profile_id):
+            calls.append(profile_id)
+            return fake_automation_launch(profile_id)
+
+        monkeypatch.setattr(automation_api.chromium, "launch_for_automation", launch_profile)
+        app = create_app(config)
+        url = f"/v1/profiles/{profile['id']}/leases"
+
+        oversized = b" " * (automation_api.MAX_LEASE_BODY_BYTES + 1)
+        declared_response = asgi_request(
+            app, "POST", url,
+            headers={**automation_auth_headers(), "Content-Type": "application/json",
+                     "Content-Length": str(len(oversized))},
+            raw_body=b"{}",
+        )
+        media_response = asgi_request(
+            app, "POST", url,
+            headers={**automation_auth_headers(), "Content-Type": "text/plain"},
+            raw_body=b'{"framework": "playwright"}',
+        )
+        # No Content-Length: the streamed reader itself must stop the body.
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+            "method": "POST", "scheme": "http", "path": url,
+            "raw_path": url.encode("ascii"), "query_string": b"",
+            "headers": [(k.lower().encode("latin-1"), v.encode("latin-1"))
+                        for k, v in {**automation_auth_headers(),
+                                     "Content-Type": "application/json"}.items()],
+            "client": ("127.0.0.1", 34567), "server": ("127.0.0.1", 43123), "root_path": "",
+        }
+        events = []
+        sent = False
+
+        async def receive():
+            nonlocal sent
+            if sent:
+                return {"type": "http.disconnect"}
+            sent = True
+            return {"type": "http.request", "body": oversized, "more_body": False}
+
+        async def send(message):
+            events.append(message)
+
+        asyncio.run(app(scope, receive, send))
+        streamed_status = next(
+            event["status"] for event in events if event["type"] == "http.response.start"
+        )
+
+        assert declared_response.status_code == 413
+        assert streamed_status == 413
+        assert media_response.status_code == 415
+        assert calls == []
+
+    def test_an_unhandled_500_response_carries_standard_headers(self, tmp_path):
+        """Issue #134: ServerErrorMiddleware responses must not bypass headers."""
+        app = create_app(make_config(tmp_path))
+
+        def explode():
+            raise RuntimeError("unhandled failure")
+
+        app.add_api_route("/v1/unhandled-probe", explode, methods=["GET"])
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+            "method": "GET", "scheme": "http", "path": "/v1/unhandled-probe",
+            "raw_path": b"/v1/unhandled-probe", "query_string": b"",
+            "headers": [(k.lower().encode("latin-1"), v.encode("latin-1"))
+                        for k, v in automation_auth_headers().items()],
+            "client": ("127.0.0.1", 34567), "server": ("127.0.0.1", 43123), "root_path": "",
+        }
+        events = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            events.append(message)
+
+        async def invoke():
+            # Starlette's ServerErrorMiddleware sends the 500 and then re-raises.
+            try:
+                await app(scope, receive, send)
+            except RuntimeError:
+                pass
+
+        asyncio.run(invoke())
+        start = next(event for event in events if event["type"] == "http.response.start")
+        response_headers = {
+            name.decode("latin-1"): value.decode("latin-1")
+            for name, value in start.get("headers", [])
+        }
+        assert start["status"] == 500
+        response = type("Response", (), {"status_code": start["status"], "headers": response_headers})
+        assert response.status_code == 500
+        lower_headers = {key.lower(): value for key, value in response.headers.items()}
+        assert lower_headers.get("x-request-id")
+        assert lower_headers.get("x-automation-api-version") == AUTOMATION_API_VERSION
+        assert lower_headers.get("x-response-duration-ms")
+
+    def test_lease_create_does_not_block_the_asgi_event_loop(self, tmp_path, monkeypatch):
+        """Issue #112: Chromium launch must run off the asyncio loop thread."""
+        config = make_config(tmp_path)
+        profile = ProfileStore(config.store_root).create("Async Launch")["profile"]
+        loop_holder = {}
+        ticks = {"ok": False}
+
+        async def tick():
+            ticks["ok"] = True
+            return True
+
+        def launch_profile(store_root, profile_id):
+            # If the ASGI loop were blocked by this call, this coroutine could
+            # never execute and the call would time out.
+            future = asyncio.run_coroutine_threadsafe(tick(), loop_holder["loop"])
+            assert future.result(timeout=3), "Chromium launch blocked the ASGI event loop"
+            return fake_automation_launch(profile_id)
+
+        monkeypatch.setattr(automation_api.chromium, "launch_for_automation", launch_profile)
+
+        class CaptureLoop:
+            def __init__(self, inner):
+                self.inner = inner
+
+            async def __call__(self, scope, receive, send):
+                loop_holder["loop"] = asyncio.get_running_loop()
+                await self.inner(scope, receive, send)
+
+        app = CaptureLoop(create_app(config))
+        response = asgi_request(
+            app, "POST", f"/v1/profiles/{profile['id']}/leases",
+            headers=automation_auth_headers(),
+        )
+
+        assert response.status_code == 201
+        assert ticks["ok"] is True
+
+    def test_config_rejects_a_token_containing_whitespace(self, tmp_path):
+        """Issue #135: an unauthenticatable token must fail at configuration."""
+        with pytest.raises(AutomationStartupError) as raised:
+            load_config_from_env({
+                ENV_HOST: "127.0.0.1",
+                ENV_PORT: "0",
+                ENV_STORE_ROOT: str(tmp_path / "safe-root"),
+                ENV_TOKEN: "token with space",
+            })
+
+        assert raised.value.code == AUTOMATION_API_CONFIGURATION_ERROR
+        assert "token with space" not in safe_startup_error_payload(raised.value)["error"]["message"]

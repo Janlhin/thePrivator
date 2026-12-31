@@ -22,17 +22,26 @@
 //! that request and nothing later can have been interleaved.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use crate::diagnostics::DiagnosticStore;
 use crate::sidecar::{SidecarProcessOutput, SidecarRunnerError};
 
 /// Idle workers kept warm. Beyond this they are dropped rather than pooled, so a
 /// burst of parallel commands does not leave a pile of processes behind.
 const MAX_IDLE_WORKERS: usize = 4;
+
+/// Hard ceiling on in-flight workers, including ones not yet returned to the
+/// idle pool. Prevents a burst of parallel commands from spawning unbounded
+/// onefile PyInstaller processes.
+const MAX_ACTIVE_WORKERS: usize = 8;
+
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Grace period for a worker to exit after its stdin closes, before it is killed.
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
@@ -46,6 +55,161 @@ const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 /// request, so which round-trip carried it does not change where it is recorded.
 const STDERR_SETTLE_WINDOW: Duration = Duration::from_millis(50);
 
+/// Windows job object that terminates the whole PyInstaller `--onefile` tree
+/// when its handle is closed. Rust's `Child::kill` only terminates the
+/// bootloader parent, leaving the Python grandchild holding its socket.
+#[cfg(windows)]
+pub(crate) mod windows_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        scheduling_class: u32,
+        priority_class: u32,
+        affinity: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(crate) struct JobGuard {
+        handle: *mut c_void,
+    }
+
+    // SAFETY: the job handle is owned exclusively by this guard and Windows
+    // permits CloseHandle from any thread; it is never shared without the guard.
+    unsafe impl Send for JobGuard {}
+    unsafe impl Sync for JobGuard {}
+
+    impl JobGuard {
+        pub(crate) fn assign(child: &Child) -> Option<Self> {
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let guard = Self { handle };
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set = SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if set == 0 {
+                    return None;
+                }
+                let assigned = AssignProcessToJobObject(
+                    handle,
+                    child.as_raw_handle() as *mut c_void,
+                );
+                if assigned == 0 {
+                    return None;
+                }
+                Some(guard)
+            }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Bounds the number of simultaneously running sidecar workers.
+struct ActiveSlots {
+    in_flight: Mutex<usize>,
+    available: Condvar,
+}
+
+impl ActiveSlots {
+    fn new() -> Self {
+        Self {
+            in_flight: Mutex::new(0),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, timeout: Duration) -> Result<ActiveSlotGuard<'_>, SidecarRunnerError> {
+        let deadline = Instant::now() + timeout;
+        let mut count = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *count >= MAX_ACTIVE_WORKERS {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SidecarRunnerError::Timeout);
+            }
+            let (next, wait) = self
+                .available
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            count = next;
+            if wait.timed_out() && *count >= MAX_ACTIVE_WORKERS {
+                return Err(SidecarRunnerError::Timeout);
+            }
+        }
+        *count += 1;
+        Ok(ActiveSlotGuard(self))
+    }
+}
+
+struct ActiveSlotGuard<'a>(&'a ActiveSlots);
+
+impl Drop for ActiveSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut count = self.0.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.0.available.notify_one();
+    }
+}
+
 /// One live sidecar process holding an open NDJSON conversation.
 struct Worker {
     child: Child,
@@ -56,6 +220,9 @@ struct Worker {
     stderr_thread: JoinHandle<()>,
     /// Diagnostics that arrived too late for their own exchange.
     pending_stderr: String,
+    /// On Windows, owns the job that kills the bootloader's Python child.
+    #[cfg(windows)]
+    job: Option<windows_job::JobGuard>,
 }
 
 impl Worker {
@@ -67,7 +234,11 @@ impl Worker {
             // cleanup cannot leave the child behind or signal the desktop app.
             command.process_group(0);
         }
+        // Force UTF-8 on the Python side so NDJSON diagnostics never encode as
+        // cp936/GBK under a non-UTF-8 Windows locale.
         command
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -75,10 +246,18 @@ impl Worker {
         let mut child = command
             .spawn()
             .map_err(|_| SidecarRunnerError::Unavailable)?;
+        #[cfg(windows)]
+        let job = windows_job::JobGuard::assign(&child);
 
-        let stdin = child.stdin.take().ok_or(SidecarRunnerError::Io)?;
-        let stdout = child.stdout.take().ok_or(SidecarRunnerError::Io)?;
-        let stderr = child.stderr.take().ok_or(SidecarRunnerError::Io)?;
+        // Every failure path after spawn must reap the child, otherwise a
+        // missing pipe handle leaks a live process.
+        let (stdin, stdout, stderr) = match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
+            (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
+            _ => {
+                kill_and_wait(&mut child);
+                return Err(SidecarRunnerError::Io);
+            }
+        };
 
         // Both pipes are drained continuously by their own thread. Reading them
         // only on demand is what made the previous implementation deadlock once
@@ -94,6 +273,8 @@ impl Worker {
             stdout_thread,
             stderr_thread,
             pending_stderr: String::new(),
+            #[cfg(windows)]
+            job,
         })
     }
 
@@ -105,12 +286,12 @@ impl Worker {
         &mut self,
         request_line: &str,
         timeout: Duration,
+        cancel: &AtomicBool,
     ) -> Result<SidecarProcessOutput, SidecarRunnerError> {
         // Carry forward anything an earlier exchange did not manage to collect.
         // Dropping it would silently lose diagnostics; each line names its own
         // request, so reporting it here records it under the right id regardless.
-        let mut stderr = std::mem::take(&mut self.pending_stderr);
-        stderr.push_str(&drain_pending(&self.stderr_rx));
+        let mut stderr = self.drain_stderr();
 
         // A stray stdout line would mean a previous response went unread, which
         // makes every later reply answer the wrong caller. Refuse to continue.
@@ -124,11 +305,21 @@ impl Worker {
             .and_then(|()| self.stdin.flush())
             .map_err(|_| SidecarRunnerError::Io)?;
 
-        let stdout = match self.stdout_rx.recv_timeout(timeout) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => return Err(SidecarRunnerError::Timeout),
-            // The reader thread ended, which means the pipe closed: the worker died.
-            Err(RecvTimeoutError::Disconnected) => return Err(SidecarRunnerError::Io),
+        let deadline = Instant::now() + timeout;
+        let stdout = loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(SidecarRunnerError::Cancelled);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SidecarRunnerError::Timeout);
+            }
+            match self.stdout_rx.recv_timeout(remaining.min(CANCEL_POLL_INTERVAL)) {
+                Ok(line) => break line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                // The reader thread ended, which means the pipe closed: the worker died.
+                Err(RecvTimeoutError::Disconnected) => return Err(SidecarRunnerError::Io),
+            }
         };
 
         stderr.push_str(&drain_settling(&self.stderr_rx, STDERR_SETTLE_WINDOW));
@@ -143,6 +334,13 @@ impl Worker {
         })
     }
 
+    /// Collect all stderr currently queued, including late diagnostics.
+    fn drain_stderr(&mut self) -> String {
+        let mut out = std::mem::take(&mut self.pending_stderr);
+        out.push_str(&drain_pending(&self.stderr_rx));
+        out
+    }
+
     /// Whether the process is still running and can take another request.
     fn is_healthy(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -154,7 +352,11 @@ impl Worker {
         self.pending_stderr.push_str(&late);
     }
 
-    fn shutdown(mut self) {
+    fn shutdown(mut self) -> String {
+        // Diagnostics that arrived during the settle window or after the last
+        // exchange must survive worker shutdown instead of being discarded.
+        let mut late = std::mem::take(&mut self.pending_stderr);
+        late.push_str(&drain_pending(&self.stderr_rx));
         // Closing stdin is the documented way to end the NDJSON loop; killing is
         // the fallback for a worker that is wedged.
         drop(self.stdin);
@@ -182,25 +384,55 @@ impl Worker {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        // Closing the job handle kills any surviving Python grandchild on
+        // Windows before reader threads are joined.
+        #[cfg(windows)]
+        drop(self.job.take());
         // Readers exit on EOF once the pipes close; join bounded so a grandchild
         // that inherited a pipe cannot hold the shutdown open forever.
         join_bounded(self.stdout_thread, WORKER_SHUTDOWN_GRACE);
         join_bounded(self.stderr_thread, WORKER_SHUTDOWN_GRACE);
+        late.push_str(&drain_pending(&self.stderr_rx));
+        late
     }
 }
 
-fn spawn_line_reader<R: std::io::Read + Send + 'static>(pipe: R) -> (Receiver<String>, JoinHandle<()>) {
+fn kill_and_wait(child: &mut Child) {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        #[cfg(unix)]
+        unsafe {
+            // The child was spawned in its own process group and has not been
+            // reaped, so -pid still names that group.
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Read newline-delimited bytes with lossy UTF-8 decoding.
+///
+/// `BufReader::lines()` aborts on the first invalid UTF-8 byte, which breaks
+/// the protocol on non-UTF-8 Windows locales whenever Python writes a Chinese
+/// profile name or error message to the pipe.
+fn spawn_line_reader<R: Read + Send + 'static>(pipe: R) -> (Receiver<String>, JoinHandle<()>) {
     let (tx, rx): (Sender<String>, Receiver<String>) = mpsc::channel();
     let handle = thread::spawn(move || {
-        let reader = BufReader::new(pipe);
-        for line in reader.lines() {
-            match line {
-                Ok(line) => {
+        let mut reader = BufReader::new(pipe);
+        let mut buffer = Vec::new();
+        loop {
+            buffer.clear();
+            match reader.read_until(b'\n', &mut buffer) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if buffer.last() == Some(&b'\n') {
+                        buffer.pop();
+                    }
+                    let line = String::from_utf8_lossy(&buffer).into_owned();
                     if tx.send(line).is_err() {
                         return;
                     }
                 }
-                Err(_) => return,
             }
         }
     });
@@ -252,19 +484,55 @@ fn drain_settling(rx: &Receiver<String>, window: Duration) -> String {
 /// Warm sidecar workers, shared across commands via Tauri managed state.
 pub struct SidecarPool {
     idle: Mutex<VecDeque<Worker>>,
+    active: ActiveSlots,
+    diagnostics_store: Mutex<Option<DiagnosticStore>>,
 }
 
 impl SidecarPool {
     pub fn new() -> Self {
         Self {
             idle: Mutex::new(VecDeque::new()),
+            active: ActiveSlots::new(),
+            diagnostics_store: Mutex::new(None),
         }
+    }
+
+    /// Attach the bridge's diagnostic store so late stderr collected on error
+    /// and shutdown paths can be persisted instead of lost.
+    pub fn attach_diagnostics(&self, store: DiagnosticStore) {
+        let mut slot = self.diagnostics_store.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(store);
+    }
+
+    fn late_stderr_context(request_line: &str) -> (&'static str, String) {
+        let parsed = serde_json::from_str::<serde_json::Value>(request_line).ok();
+        let method = parsed
+            .as_ref()
+            .and_then(|value| value.get("method"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|method| !method.is_empty())
+            .unwrap_or("sidecar.exchange");
+        // Keep the method static only when it matches a known safe label;
+        // normalize_event rejects unsafe methods anyway.
+        let request_id = parsed
+            .as_ref()
+            .and_then(|value| value.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("bridge-late-stderr")
+            .to_string();
+        let method = match method {
+            "desktop.data" => "desktop.data",
+            "health.status" => "health.status",
+            _ => "sidecar.exchange",
+        };
+        (method, request_id)
     }
 
     /// Run one request on a warm worker, spawning one if none is free.
     ///
     /// `spawn` is a factory rather than a stored command because a `StdCommand`
     /// cannot be cloned, and the Tauri sidecar path is resolved per call.
+    #[allow(dead_code)]
     pub fn run<F>(
         &self,
         spawn: F,
@@ -274,52 +542,87 @@ impl SidecarPool {
     where
         F: FnOnce() -> Result<StdCommand, SidecarRunnerError>,
     {
+        self.run_with_cancel(spawn, request_line, timeout, &AtomicBool::new(false))
+    }
+
+    /// Same as `run`, but polls `cancel` so an abandoned IPC future stops
+    /// waiting on a worker promptly instead of holding it until timeout.
+    pub fn run_with_cancel<F>(
+        &self,
+        spawn: F,
+        request_line: String,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<SidecarProcessOutput, SidecarRunnerError>
+    where
+        F: FnOnce() -> Result<StdCommand, SidecarRunnerError>,
+    {
+        let _slot = self.active.acquire(timeout)?;
         let mut worker = match self.take_idle() {
             Some(worker) => worker,
             None => Worker::spawn(spawn()?)?,
         };
 
-        match worker.exchange(&request_line, timeout) {
+        match worker.exchange(&request_line, timeout, cancel) {
             Ok(output) => {
                 if worker.is_healthy() {
                     worker.absorb_late_stderr();
                     self.put_idle(worker);
                 } else {
-                    worker.shutdown();
+                    let (method, request_id) = Self::late_stderr_context(&request_line);
+                    let late = worker.shutdown();
+                    self.persist_late_stderr_with(&late, method, &request_id);
                 }
                 Ok(output)
             }
             Err(error) => {
-                // A worker that timed out is still mid-request: its next response
-                // would answer the wrong caller. Never reuse it.
-                worker.shutdown();
-                Err(error)
+                // A worker that timed out or was cancelled is still mid-request:
+                // its next response would answer the wrong caller. Never reuse it.
+                let (method, request_id) = Self::late_stderr_context(&request_line);
+                let late = worker.shutdown();
+                self.persist_late_stderr_with(&late, method, &request_id);
+                if late.trim().is_empty() {
+                    Err(error)
+                } else {
+                    Err(SidecarRunnerError::WithStderr(Box::new(error), late))
+                }
             }
         }
     }
 
+    fn persist_late_stderr_with(&self, stderr: &str, method: &str, request_id: &str) {
+        if stderr.trim().is_empty() {
+            return;
+        }
+        let store = self
+            .diagnostics_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(store) = store {
+            store.append_sidecar_stderr_events(stderr, method, request_id);
+        }
+    }
+
     fn take_idle(&self) -> Option<Worker> {
-        let mut idle = self.idle.lock().ok()?;
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(mut worker) = idle.pop_front() {
             if worker.is_healthy() {
                 return Some(worker);
             }
             // Dropped while idle -- discard and try the next one.
             drop(idle);
-            worker.shutdown();
-            idle = self.idle.lock().ok()?;
+            let _ = worker.shutdown();
+            idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         }
         None
     }
 
     fn put_idle(&self, worker: Worker) {
-        let Ok(mut idle) = self.idle.lock() else {
-            worker.shutdown();
-            return;
-        };
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         if idle.len() >= MAX_IDLE_WORKERS {
             drop(idle);
-            worker.shutdown();
+            let _ = worker.shutdown();
             return;
         }
         idle.push_back(worker);
@@ -327,12 +630,15 @@ impl SidecarPool {
 
     /// Stop every pooled worker. Called when the app shuts down.
     pub fn shutdown(&self) {
-        let drained: Vec<Worker> = match self.idle.lock() {
-            Ok(mut idle) => idle.drain(..).collect(),
-            Err(_) => return,
-        };
+        let drained: Vec<Worker> = self
+            .idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
         for worker in drained {
-            worker.shutdown();
+            let late = worker.shutdown();
+            self.persist_late_stderr_with(&late, "sidecar.exchange", "bridge-late-stderr");
         }
     }
 
@@ -588,13 +894,15 @@ for raw in sys.stdin:
     fn idle_workers_are_capped() {
         let pool = SidecarPool::new();
         let mut workers = Vec::new();
-        for _ in 0..(MAX_IDLE_WORKERS + 2) {
+        // Independent literal bound: if the cap is raised or removed, this test
+        // must fail rather than moving the expected value with the implementation.
+        for _ in 0..6 {
             workers.push(Worker::spawn(echo_worker_command()).expect("worker spawns"));
         }
         for worker in workers {
             pool.put_idle(worker);
         }
 
-        assert_eq!(pool.idle_count(), MAX_IDLE_WORKERS);
+        assert_eq!(pool.idle_count(), 4);
     }
 }

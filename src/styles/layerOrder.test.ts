@@ -23,6 +23,12 @@ const styleSheets: Record<string, string> = import.meta.glob("./*.css", {
   eager: true,
 });
 
+const cssModules: Record<string, string> = import.meta.glob("../**/*.module.css", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
 /** Import specifiers, in the order the module system will evaluate them. */
 function importOrder(source: string): string[] {
   return [...source.matchAll(/^import\s+(?:[^"']*?from\s+)?["']([^"']+)["'];?$/gm)].map((match) => match[1] ?? "");
@@ -83,5 +89,21 @@ describe("cascade layer order", () => {
         .trim()
         .replace(/\/\*[\s\S]*?\*\//g, ""),
     ).toBe("");
+  });
+
+  it("wraps every CSS module in @layer components", () => {
+    const paths = Object.keys(cssModules);
+    expect(paths.length).toBeGreaterThanOrEqual(15);
+    for (const [path, source] of Object.entries(cssModules)) {
+      const stripped = source.replace(/\/\*[\s\S]*?\*\//g, "").trim();
+      expect(stripped.startsWith("@layer components {"), `${path} opens with an unlayered rule`).toBe(true);
+      expect(stripped.endsWith("}"), `${path} has an unlayered rule after its layer block`).toBe(true);
+    }
+  });
+
+  it("relies on the shared focus ring instead of stacking a second outline", () => {
+    const proxyExit = cssModules["../features/profiles/ProxyExit.module.css"] ?? "";
+    expect(proxyExit).not.toMatch(/outline\s*:/);
+    expect(styleSheets["./reset.css"] ?? "").toContain("var(--focus-ring)");
   });
 });

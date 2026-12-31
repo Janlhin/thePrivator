@@ -12,12 +12,14 @@ import math
 import os
 import re
 import shutil
+import time
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, List, Mapping, Optional, Sequence, Union
 
+from .desktop_data import sync_directory
 from .identity import DEFAULT_REAL_IDENTITY, curated_preset, normalize_identity, warnings_for_identity
 from .profile_sections import (
     default_launch,
@@ -282,8 +284,15 @@ class ProfileRecord:
             else default_sync(local_device_id())
         )
 
+        try:
+            engine = normalize_engine(data.get("engine"))
+        except SidecarError:
+            raise_corrupt_store()
+
         if defaults != asdict(
-            defaults_for_store_version(store_version, proxy=proxy, identity=identity, launch=launch)
+            defaults_for_store_version(
+                store_version, proxy=proxy, identity=identity, launch=launch, engine=engine
+            )
         ):
             raise_corrupt_store()
 
@@ -297,11 +306,6 @@ class ProfileRecord:
 
         revision = data.get("proxyRevision", "initial")
         if not isinstance(revision, str) or len(revision) > 64:
-            raise_corrupt_store()
-
-        try:
-            engine = normalize_engine(data.get("engine"))
-        except SidecarError:
             raise_corrupt_store()
 
         return cls(
@@ -688,6 +692,13 @@ class ProfileStore:
             device_id=self.device_id)
         self._write_profiles([updated if p.id == profile_id else p for p in profiles])
 
+    def update_import_metadata(self, profile_id: str, metadata: Mapping[str, Any]) -> None:
+        """Correct optional import metadata after a partial user-data copy."""
+        profiles = self._read_profiles()
+        target = self._find_profile(profiles, profile_id)
+        updated = replace(target, metadata=normalize_profile_metadata(metadata))
+        self._write_profiles([updated if profile.id == target.id else profile for profile in profiles])
+
     def update_organization(self, profile_id: str, organization: Mapping[str, Any]) -> JsonObject:
         """Replace one profile's folder, tags, notes, favourite flag and colour.
 
@@ -939,6 +950,7 @@ class ProfileStore:
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(temp_file, self.store_file)
+                sync_directory(self.store_file.parent)
             finally:
                 if temp_file.exists():
                     temp_file.unlink()
@@ -1132,7 +1144,9 @@ def derive_defaults(*, proxy: Any, identity: Any, launch: Any, engine: str = DEF
     )
 
 
-def defaults_for_store_version(store_version: int, *, proxy: Any, identity: Any, launch: Any) -> ProfileDefaults:
+def defaults_for_store_version(
+    store_version: int, *, proxy: Any, identity: Any, launch: Any, engine: str = DEFAULT_ENGINE
+) -> ProfileDefaults:
     """Reproduce the defaults rule of the version a record was written under.
 
     Migration has to verify a stored record against the rule that was in force
@@ -1141,7 +1155,7 @@ def defaults_for_store_version(store_version: int, *, proxy: Any, identity: Any,
     version instead of being switched off for the ones being migrated.
     """
     if store_version >= 4:
-        return derive_defaults(proxy=proxy, identity=identity, launch=launch, engine=DEFAULT_ENGINE)
+        return derive_defaults(proxy=proxy, identity=identity, launch=launch, engine=engine)
     return ProfileDefaults(proxyMode=normalize_proxy_config(proxy)["mode"])
 
 
@@ -1416,25 +1430,71 @@ def local_device_id(store_root: Optional[Union[str, Path]] = None) -> str:
         return cached
 
     path = root / DEVICE_FILE
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        device_id = payload.get("deviceId")
-        if isinstance(device_id, str) and is_uuid(device_id):
-            _DEVICE_ID_CACHE[key] = device_id
-            return device_id
-    except (OSError, json.JSONDecodeError, AttributeError):
-        pass
+
+    def persisted_id() -> Optional[str]:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            candidate = payload.get("deviceId")
+            if isinstance(candidate, str) and is_uuid(candidate):
+                return candidate
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
+        return None
+
+    existing = persisted_id()
+    if existing is not None:
+        _DEVICE_ID_CACHE[key] = existing
+        return existing
 
     device_id = str(uuid.uuid4())
+    temporary = path.with_name(f".{DEVICE_FILE}.{uuid.uuid4().hex}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump({"deviceId": device_id}, handle)
-    except OSError:
+        from .storage_access import activity_lock
+        from .protocol import SidecarError
+
+        # Two sidecar processes can cold-start together. Serialize creation on a
+        # separate lock (the store root itself may already hold a shared lease)
+        # and re-read so the loser adopts the winner's id instead of diverging.
+        lock = None
+        for attempt in range(400):
+            try:
+                lock = activity_lock(path.parent, exclusive=True, check=False)
+                lock.__enter__()
+                break
+            except (OSError, SidecarError) as exc:
+                # Windows can reject a concurrent open of the lock file itself
+                # before LockFileEx sees the contention; both mean retry.
+                lock = None
+                if isinstance(exc, SidecarError) and exc.code != "VAULT_BUSY":
+                    raise
+                if attempt == 399:
+                    raise
+                time.sleep(0.005)
+        try:
+            shared = persisted_id()
+            if shared is not None:
+                _DEVICE_ID_CACHE[key] = shared
+                return shared
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump({"deviceId": device_id}, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            sync_directory(path.parent)
+        finally:
+            if lock is not None:
+                try:
+                    lock.__exit__(None, None, None)
+                except OSError:
+                    pass
+    except (OSError, SidecarError):
         # Not persisting it only costs stability across restarts, which is a sync
         # inconvenience rather than a reason to fail a profile read.
         pass
+    finally:
+        temporary.unlink(missing_ok=True)
     _DEVICE_ID_CACHE[key] = device_id
     return device_id
 

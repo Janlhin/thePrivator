@@ -95,6 +95,64 @@ def test_partial_cleanup_retry_cannot_overwrite_complete_snapshot(tmp_path, monk
     assert path.read_bytes() == b'latest session'
 
 
+def _interrupted_seal_with_residual_plaintext(tmp_path, monkeypatch):
+    _, _, path = seed(tmp_path)
+    vault.command(tmp_path, 'enable', {'password': 'secret123'})
+    unlocked = vault.command(tmp_path, 'unlock', {'password': 'secret123'})
+    path.write_bytes(b'latest session')
+    def interrupted(root):
+        # Simulate a crash between committing the snapshot and removing the
+        # plaintext: phase becomes 'sealing' with both plaintext items left.
+        raise OSError('simulated cleanup interruption')
+    monkeypatch.setattr(vault, 'remove_plaintext', interrupted)
+    with pytest.raises(SidecarError):
+        vault.command(tmp_path, 'lock', {'sessionKey': unlocked['sessionKey']})
+    monkeypatch.undo()
+    assert path.read_bytes() == b'latest session'
+    return path
+
+
+def test_failed_restore_rollback_preserves_residual_in_backup(tmp_path, monkeypatch):
+    path = _interrupted_seal_with_residual_plaintext(tmp_path, monkeypatch)
+    real_replace = vault.os.replace
+    def failing_replace(source, destination, *args, **kwargs):
+        # Fail the commit of the restored snapshot AND the rollback of the same
+        # item: the residual plaintext must survive in the backup directory.
+        if destination == tmp_path / 'profile-store':
+            raise OSError('simulated double failure')
+        return real_replace(source, destination, *args, **kwargs)
+    monkeypatch.setattr(vault.os, 'replace', failing_replace)
+    with pytest.raises(SidecarError):
+        vault.command(tmp_path, 'unlock', {'password': 'secret123'})
+    monkeypatch.undo()
+    backup = tmp_path / '.vault-restore-previous'
+    assert (backup / 'profile-store').is_dir()
+    backup_cookie = backup / path.relative_to(tmp_path)
+    assert backup_cookie.read_bytes() == b'latest session'
+    assert vault.status(tmp_path)['recoveryRequired']
+    # Recovery must still converge once the second failure is gone.
+    vault.command(tmp_path, 'unlock', {'password': 'secret123'})
+    assert path.read_bytes() == b'latest session'
+
+
+def test_failed_restore_rollback_success_cleans_backup(tmp_path, monkeypatch):
+    path = _interrupted_seal_with_residual_plaintext(tmp_path, monkeypatch)
+    real_replace = vault.os.replace
+    def failing_replace(source, destination, *args, **kwargs):
+        if source == tmp_path / '.vault-restore' / 'profile-store':
+            raise OSError('simulated commit failure')
+        return real_replace(source, destination, *args, **kwargs)
+    monkeypatch.setattr(vault.os, 'replace', failing_replace)
+    with pytest.raises(SidecarError):
+        vault.command(tmp_path, 'unlock', {'password': 'secret123'})
+    monkeypatch.undo()
+    # The rollback restored the residual plaintext from the backup, so the
+    # backup and stage are no longer needed and must be cleaned up.
+    assert path.read_bytes() == b'latest session'
+    assert not (tmp_path / '.vault-restore-previous').exists()
+    assert not (tmp_path / '.vault-restore').exists()
+
+
 def test_failed_archive_preserves_plaintext_and_allows_recovery(tmp_path, monkeypatch):
     _, _, path = seed(tmp_path)
     def disk_full(*args, **kwargs):

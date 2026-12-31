@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 import time
+import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
 from decimal import Decimal
@@ -19,7 +20,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
 from . import chromium
+from .desktop_data import sync_directory
 from .profiles import ProfileRecord, ProfileStore
+# Exported cookie files hold live session credentials; the same owner-only
+# restriction the sync store uses must cover them on Windows too.
+from .sync.folder_store import restrict_owner_only
 from .protocol import (
     INVALID_REQUEST,
     JsonObject,
@@ -357,6 +362,7 @@ def _read_profile_cookies(
             column
             for column in (
                 "host_key",
+                "top_frame_site_key",
                 "name",
                 "value",
                 "encrypted_value",
@@ -395,6 +401,12 @@ def _cookie_from_db_row(
     row: sqlite3.Row, columns: Sequence[str], warnings: WarningAccumulator
 ) -> Optional[CookieDTO]:
     data = {column: row[column] for column in columns}
+    # CHIPS partition keys cannot be represented in the portable cookie format.
+    # Skip such rows rather than exporting them as global cookies, which would
+    # silently widen their scope on import.
+    if data.get("top_frame_site_key"):
+        warnings.add("COOKIE_ROW_UNSUPPORTED")
+        return None
     raw_value = data.get("value", "")
     encrypted_value = data.get("encrypted_value")
     if (not isinstance(raw_value, str) or raw_value == "") and _has_encrypted_value(encrypted_value):
@@ -601,11 +613,17 @@ def _parse_netscape_cookie_text(text: str) -> tuple[list[CookieDTO], int, Warnin
         if not expires.isdecimal():
             _raise_invalid_cookie_file()
         expires_int = int(expires)
+        # Netscape uses a leading dot for domain cookies; honor hostOnly so
+        # ".example.invalid FALSE" does not become a subdomain-matching cookie.
+        clean_domain = domain.lstrip(".")
+        if not clean_domain:
+            _raise_invalid_cookie_file()
+        host_only = not include_subdomains_bool
         cookies.append(
             normalize_cookie(
                 {
-                    "domain": domain,
-                    "hostOnly": not include_subdomains_bool,
+                    "domain": clean_domain if host_only else f".{clean_domain}",
+                    "hostOnly": host_only,
                     "path": path,
                     "name": name,
                     "value": value,
@@ -838,8 +856,11 @@ def _resolve_cookie_db_path(
 def _connect_cookie_db(path: Path, *, read_only: bool) -> sqlite3.Connection:
     try:
         if read_only:
+            # Percent-encode the path: a raw '#' starts a URI fragment and
+            # swallows ?mode=ro, while '%' gets decoded into the wrong path.
+            uri = Path(path).absolute().as_uri() + "?mode=ro"
             connection = sqlite3.connect(
-                f"file:{path}?mode=ro",
+                uri,
                 uri=True,
                 timeout=SQLITE_TIMEOUT_SECONDS,
             )
@@ -955,13 +976,28 @@ def _empty_cookie() -> CookieDTO:
 
 def _write_export_file(destination_path: Union[str, Path], content: str) -> None:
     path = _selected_path(destination_path, read=False)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        path.write_text(content, encoding="utf-8")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        # os.chmod is not a security boundary on Windows, so the exported
+        # session file needs a real owner-only DACL on both the temporary and
+        # the final path (rename keeps the inode's ACL, the second call keeps
+        # the contract explicit if the two ever diverge).
+        restrict_owner_only(temporary, 0o600)
+        os.replace(temporary, path)
+        restrict_owner_only(path, 0o600)
+        sync_directory(path.parent)
     except OSError as exc:
         raise SidecarError(
             code=PORTABILITY_COOKIE_WRITE_FAILED,
             message="Cookie export file could not be written.",
         ) from exc
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _selected_path(value: Union[str, Path], *, read: bool) -> Path:

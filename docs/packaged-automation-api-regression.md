@@ -32,10 +32,10 @@ Public checker pages are not the authority for this regression. If a public chec
 
 Install the normal development stack first:
 
-- Node.js 20.19 or newer.
-- npm dependencies installed with `npm install`. The Playwright client dependency is already pinned in `package-lock.json`; the S05 verifier uses `playwright-core` to attach to Chromium launched by ThePrivator rather than downloading a browser.
-- Python 3.8 or newer with the sidecar development dependencies installed.
-- Rust stable and Cargo on `PATH`.
+- Node.js `^22.18 || ^24.11 || >=26` (CI uses Node 24; see `engines.node`).
+- npm dependencies installed with `npm ci`. The Playwright client dependency is already pinned in `package-lock.json`; the S05 verifier uses `playwright-core` to attach to Chromium launched by ThePrivator rather than downloading a browser.
+- Python 3.11 or 3.12 with the sidecar development dependencies installed.
+- Rust 1.95+ and Cargo on `PATH` (`src-tauri/Cargo.toml` `rust-version`).
 - Tauri system dependencies for your OS.
 - `tauri-driver` on `PATH`. A common setup is installing the Tauri CLI with WebDriver support and ensuring Cargo’s bin directory is available in your shell.
 - A platform WebDriver backend for the packaged Tauri webview. On Linux this usually means WebKit WebDriver support through `WebKitWebDriver` or your distro’s equivalent package.
@@ -49,7 +49,7 @@ Missing `tauri-driver`, platform WebDriver, display, Chromium, or Python sidecar
 Run commands from the repository root.
 
 ```bash
-npm install
+npm ci
 python -m pip install -r requirements-dev.txt
 npm run sidecar:build
 ```
@@ -57,7 +57,7 @@ npm run sidecar:build
 Use the unit contract checks before the full packaged run when you are changing the verifier or diagnosing a regression:
 
 ```bash
-npm test -- --run scripts/verify-s06.test.mjs scripts/verify-m004-s05.test.mjs
+node node_modules/vitest/vitest.mjs run scripts/verify-s06.test.mjs scripts/verify-m004-s05.test.mjs
 ```
 
 Use preflight when you only want to validate local WebDriver and browser prerequisites before paying for a package build:

@@ -38,6 +38,19 @@ function realIdentity(): ProfileIdentity {
  * would be applied to the original draft and the test would quietly check a
  * one-edit-deep version of the component.
  */
+it("disables preset selection while a curated preset request is in flight", () => {
+  render(
+    <FingerprintForm
+      draft={createIdentityDraftState(realIdentity())}
+      warnings={[]}
+      applyingPreset
+      onChange={vi.fn()}
+    />,
+  );
+
+  expect(screen.getByLabelText(/start from a preset/i)).toBeDisabled();
+});
+
 it("keeps preset explanations collapsed until Info is requested", () => {
   renderForm();
   const info = screen.getByRole("button", { name: "Preset information" });

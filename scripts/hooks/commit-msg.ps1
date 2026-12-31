@@ -12,7 +12,8 @@ $PSNativeCommandUseErrorActionPreference = $false
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location -LiteralPath $repoRoot
 try {
-  & (Join-Path $repoRoot 'node_modules/.bin/commitlint.ps1') --edit $MessageFile
+  $node = (Get-Command node -ErrorAction Stop).Source
+  & $node (Join-Path $repoRoot 'node_modules/@commitlint/cli/cli.js') --edit $MessageFile
   if ($LASTEXITCODE -ne 0) {
     Write-Host 'Commit message rejected by commitlint.' -ForegroundColor Red
     exit $LASTEXITCODE

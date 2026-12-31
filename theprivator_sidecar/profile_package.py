@@ -23,7 +23,12 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
 from . import chromium, cookies
+from .desktop_data import sync_directory
 from .profile_sections import normalize_launch, normalize_organization
+# Exported packages and their unpacked payloads carry live cookie/session
+# material; the sync store's owner-only restriction must cover them on
+# Windows too, where os.chmod does not touch inherited ACEs.
+from .sync.folder_store import restrict_owner_only
 from .profiles import (
     MAX_PROFILE_NAME_LENGTH,
     ProfileRecord,
@@ -466,23 +471,31 @@ def _write_package_archive(
     payload_files: Sequence[PayloadFile],
 ) -> None:
     manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr(_zip_info(MANIFEST_MEMBER), manifest_bytes)
-            archive.writestr(_zip_info(COOKIE_MEMBER), cookie_bytes)
-            for item in payload_files:
-                archive.write(item.source_path, f"{PAYLOAD_PREFIX}{item.relative_path}")
-    except OSError as exc:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as output:
+            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(_zip_info(MANIFEST_MEMBER), manifest_bytes)
+                archive.writestr(_zip_info(COOKIE_MEMBER), cookie_bytes)
+                for item in payload_files:
+                    archive.write(item.source_path, f"{PAYLOAD_PREFIX}{item.relative_path}")
+            output.flush()
+            os.fsync(output.fileno())
+        # os.chmod is not a security boundary on Windows; a package holds the
+        # user's session cookies, so restrict the real DACL too.
+        restrict_owner_only(temporary, 0o600)
+        os.replace(temporary, destination)
+        restrict_owner_only(destination, 0o600)
+        sync_directory(destination.parent)
+    except (OSError, zipfile.BadZipFile) as exc:
         raise SidecarError(
             code=PORTABILITY_PACKAGE_WRITE_FAILED,
             message="Profile package could not be written.",
         ) from exc
-    except zipfile.BadZipFile as exc:
-        raise SidecarError(
-            code=PORTABILITY_PACKAGE_WRITE_FAILED,
-            message="Profile package could not be written.",
-        ) from exc
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _zip_info(member_name: str) -> zipfile.ZipInfo:
@@ -964,7 +977,7 @@ def _stage_and_verify_payload_members(
         _raise_invalid_package()
 
     total_bytes = 0
-    staged_payload_dir.mkdir(parents=True, exist_ok=True)
+    staged_payload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     for entry in entries:
         member_name = f"{PAYLOAD_PREFIX}{entry.relative_path}"
         info = by_name.get(member_name)
@@ -982,16 +995,18 @@ def _stage_and_verify_payload_members(
                 message="Profile package payload is too large.",
             )
         target = _safe_staged_payload_target(staged_payload_dir, entry.relative_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         digest = hashlib.sha256()
         try:
-            with archive.open(info, "r") as source, target.open("wb") as destination:
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with archive.open(info, "r") as source, os.fdopen(descriptor, "wb") as destination:
                 while True:
                     chunk = source.read(1024 * 1024)
                     if not chunk:
                         break
                     digest.update(chunk)
                     destination.write(chunk)
+            restrict_owner_only(target, 0o600)
         except (OSError, zipfile.BadZipFile) as exc:
             raise PackageValidationError(
                 code=PORTABILITY_PACKAGE_READ_FAILED,
@@ -1029,7 +1044,7 @@ def _read_member_bytes(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit: i
 
 def _copy_prepared_payload(source: Path, destination: Path) -> None:
     try:
-        destination.mkdir(parents=True, exist_ok=True)
+        destination.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not source.exists():
             return
         _copy_directory_contents(source, destination)
@@ -1061,10 +1076,13 @@ def _copy_directory_contents(source: Path, destination: Path) -> None:
         target_path = destination / entry.name
         try:
             if entry.is_dir(follow_symlinks=False):
-                target_path.mkdir(exist_ok=True)
+                target_path.mkdir(exist_ok=True, mode=0o700)
                 _copy_directory_contents(entry_path, target_path)
             elif entry.is_file(follow_symlinks=False):
                 shutil.copy2(entry_path, target_path, follow_symlinks=False)
+                # 0o600 alone is meaningless on Windows; imported payloads can
+                # contain session cookies, so write the owner-only DACL too.
+                restrict_owner_only(target_path, 0o600)
             else:
                 raise PackageImportCommitError(
                     code=PORTABILITY_PACKAGE_PAYLOAD_FAILED,

@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
     file xz-utils xvfb xauth dbus-x11 xdotool imagemagick \
     && rm -rf /var/lib/apt/lists/*
-ARG NODE_VERSION=20.19.0
+ARG NODE_VERSION=24.11.0
 RUN curl -fsSLO https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz \
     && curl -fsSL https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt -o node-checksums \
     && grep " node-v${NODE_VERSION}-linux-x64.tar.xz$" node-checksums | sha256sum -c - \

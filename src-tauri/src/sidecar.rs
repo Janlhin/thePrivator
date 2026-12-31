@@ -63,6 +63,16 @@ const SYNC_RUN_TIMEOUT: Duration = Duration::from_secs(600);
 const SYNC_RESOLVE_TIMEOUT: Duration = Duration::from_secs(300);
 const SYNC_PREPARE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_PROFILE_PACKAGE_ARGUMENT_CHARS: usize = 4096;
+// Bounded desktop budget; abandoned IPC futures cancel their blocking exchange
+// cooperatively instead of pinning a worker for an hour.
+const DESKTOP_DATA_TIMEOUT: Duration = Duration::from_secs(120);
+// vault.enable/unlock/lock/disable seal or restore the whole profile store
+// through desktop.data, and a large store can legitimately exceed the 120s
+// CRUD budget -- cutting it off would surface as a spurious "unlock failed"
+// while the sidecar is still working. 15 minutes keeps the abandoned-future
+// guarantee (a dead future no longer pins a worker for an hour) while leaving
+// headroom for slow disks; the non-vault desktop actions stay at 120s.
+const DESKTOP_DATA_VAULT_TIMEOUT: Duration = Duration::from_secs(900);
 
 const COOKIE_FORMAT_THEPRIVATOR_JSON: &str = "theprivator-json";
 
@@ -114,6 +124,11 @@ pub enum SidecarRunnerError {
     Timeout,
     Io,
     Locked,
+    Protocol,
+    Cancelled,
+    AutomationApiStop(SidecarCommandError),
+    /// An error that also collected stderr from a worker being torn down.
+    WithStderr(Box<SidecarRunnerError>, String),
 }
 
 #[async_trait]
@@ -145,11 +160,23 @@ impl TauriSidecarRunner {
             .try_state::<Arc<SidecarPool>>()
             .map(|state| state.inner().clone())
             .unwrap_or_else(|| Arc::new(SidecarPool::new()));
+        if let Some(store) = &diagnostics_store {
+            pool.attach_diagnostics(store.clone());
+        }
         Self {
             app,
             diagnostics_store,
             pool,
         }
+    }
+}
+
+/// Flags a blocking exchange as abandoned when the IPC future is dropped.
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -165,17 +192,32 @@ impl SidecarRunner for TauriSidecarRunner {
         // pool calls only if it actually needs a new worker.
         let app = self.app.clone();
         let pool = self.pool.clone();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(cancelled.clone());
 
         tokio::task::spawn_blocking(move || {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(SidecarRunnerError::Cancelled);
+            }
             let state = app.state::<DesktopDataState>();
             let mut request: Value = serde_json::from_str(&request_line).map_err(|_| SidecarRunnerError::Io)?;
             let action = request["params"]["action"].as_str().unwrap_or("").to_owned();
             let is_desktop = request["method"] == "desktop.data";
             let vault_change = is_desktop && action.starts_with("vault.") && action != "vault.status";
             let exclusive = vault_change || (is_desktop && action == "settings.save");
-            let mut write_guard = if exclusive { Some(state.key.write().map_err(|_| SidecarRunnerError::Io)?) } else { None };
-            let read_guard = if exclusive { None } else { Some(state.key.read().map_err(|_| SidecarRunnerError::Io)?) };
-            let key = write_guard.as_ref().and_then(|g| g.as_ref()).or_else(|| read_guard.as_ref().and_then(|g| g.as_ref())).cloned();
+            // Serialize exclusive exchanges on a dedicated mutex instead of the
+            // RwLock: state.key.read() stays responsive for health checks,
+            // vault.status, automation API start, and exit sealing.
+            let _vault_io = if exclusive {
+                Some(state.vault_io.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+            } else {
+                None
+            };
+            let key = state
+                .key
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             let root = app.path().app_data_dir().map_err(|_| SidecarRunnerError::Configuration)?;
             let protected = root.join("vault.json").exists();
             let public = is_desktop && matches!(action.as_str(), "settings.get" | "settings.save" | "storage.usage" | "machine.info" | "vault.status" | "vault.unlock" | "vault.disable");
@@ -183,32 +225,38 @@ impl SidecarRunner for TauriSidecarRunner {
                 return Err(SidecarRunnerError::Locked);
             }
             if vault_change {
-                app.state::<crate::automation_api::AutomationApiSupervisor>().stop().map_err(|_| SidecarRunnerError::Io)?;
+                app.state::<crate::automation_api::AutomationApiSupervisor>()
+                    .stop()
+                    .map_err(SidecarRunnerError::AutomationApiStop)?;
                 if action == "vault.lock" {
                     request["params"]["sessionKey"] = json!(key);
                 }
             }
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(SidecarRunnerError::Cancelled);
+            }
             let spawn = || -> Result<StdCommand, SidecarRunnerError> {
                 app.shell().sidecar(SIDECAR_LOGICAL_NAME).map(StdCommand::from).map_err(|_| SidecarRunnerError::Configuration)
             };
-            if vault_change { if let Some(guard) = write_guard.as_mut() { **guard = None; } }
-            let mut output = pool.run(spawn, serde_json::to_string(&request).map_err(|_| SidecarRunnerError::Io)?, timeout)?;
+            let mut output = pool.run_with_cancel(
+                spawn,
+                serde_json::to_string(&request).map_err(|_| SidecarRunnerError::Io)?,
+                timeout,
+                &cancelled,
+            )?;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(SidecarRunnerError::Cancelled);
+            }
             if is_desktop && action.starts_with("vault.") {
-                let mut response: Value = serde_json::from_str(output.stdout.trim()).map_err(|_| SidecarRunnerError::Io)?;
-                if response["ok"] == true {
-                    let session_key = response["result"].as_object_mut().and_then(|r| r.remove("sessionKey")).and_then(|v| v.as_str().map(String::from));
-                    if let Some(guard) = write_guard.as_mut() {
-                        **guard = session_key;
-                    } else {
-                        response["result"]["locked"] = json!(protected && key.is_none());
-                        if key.is_some() { response["result"]["recoveryRequired"] = json!(false); }
-                    }
-                }
-                if response["ok"] != true {
-                    // A committed snapshot may already have replaced partial plaintext.
-                    // Require password recovery before any further data access.
-                    if let Some(guard) = write_guard.as_mut() { **guard = None; }
-                }
+                let mut response: Value = serde_json::from_str(output.stdout.trim())
+                    .map_err(|_| SidecarRunnerError::Protocol)?;
+                let mut guard = if vault_change {
+                    Some(state.key.write().unwrap_or_else(|poisoned| poisoned.into_inner()))
+                } else {
+                    None
+                };
+                apply_vault_response(&mut response, &action, protected, &key, guard.as_deref_mut())?;
+                drop(guard);
                 // Filter private key material before response parsing or diagnostic handling.
                 output.stdout = serde_json::to_string(&response).map_err(|_| SidecarRunnerError::Io)?;
             }
@@ -223,11 +271,87 @@ impl SidecarRunner for TauriSidecarRunner {
     }
 }
 
+/// Apply authoritative vault state to a `vault.*` response.
+///
+/// Key material is stripped from every branch (success or error). A failed
+/// unlock must never erase a live session key: the store is still plaintext on
+/// disk and exit sealing depends on that key. Only an explicit successful seal
+/// (lock/disable/enable) clears it.
+fn apply_vault_response(
+    response: &mut Value,
+    action: &str,
+    protected: bool,
+    key: &Option<String>,
+    write_guard: Option<&mut Option<String>>,
+) -> Result<(), SidecarRunnerError> {
+    // Capture authoritative key material before stripping it from the response.
+    let session_key = response
+        .get("result")
+        .and_then(Value::as_object)
+        .and_then(|result| result.get("sessionKey"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    if let Some(object) = response.as_object_mut() {
+        if let Some(result) = object.get_mut("result").and_then(Value::as_object_mut) {
+            result.remove("sessionKey");
+        }
+        if let Some(error) = object.get_mut("error").and_then(Value::as_object_mut) {
+            error.remove("sessionKey");
+        }
+    }
+
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+
+    match action {
+        "vault.unlock" => {
+            if let Some(guard) = write_guard {
+                if let Some(session_key) = session_key {
+                    *guard = Some(session_key);
+                }
+            }
+        }
+        "vault.lock" | "vault.disable" | "vault.enable" => {
+            if let Some(guard) = write_guard {
+                *guard = None;
+            }
+        }
+        "vault.status" => {
+            // Never IndexMut an unvalidated response: a non-object result
+            // previously panicked inside spawn_blocking and poisoned the lock.
+            let result = response
+                .get_mut("result")
+                .and_then(Value::as_object_mut)
+                .ok_or(SidecarRunnerError::Protocol)?;
+            result.insert("locked".into(), json!(protected && key.is_none()));
+            if key.is_some() {
+                result.insert("recoveryRequired".into(), json!(false));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct DesktopDataState {
     pub key: std::sync::RwLock<Option<String>>,
+    /// Serializes exclusive desktop exchanges without holding `key` across I/O.
+    pub vault_io: std::sync::Mutex<()>,
     pub closing: std::sync::atomic::AtomicBool,
     pub exit_ready: std::sync::atomic::AtomicBool,
+}
+
+/// Only the vault actions that seal or restore the whole profile store need
+/// the 900s budget; vault.status and any other vault.<x> action are cheap
+/// reads or quick refusals and must stay on the 120s CRUD budget.
+fn desktop_data_timeout(action: &str) -> Duration {
+    if matches!(action, "vault.enable" | "vault.unlock" | "vault.lock" | "vault.disable") {
+        DESKTOP_DATA_VAULT_TIMEOUT
+    } else {
+        DESKTOP_DATA_TIMEOUT
+    }
 }
 
 #[tauri::command]
@@ -241,7 +365,8 @@ pub async fn desktop_data(app: tauri::AppHandle, action: String, params: Value) 
     args.insert("action".into(), json!(action));
     args.insert("storeRoot".into(), json!(resolve_profile_store_root(&app)?));
     let runner = TauriSidecarRunner::new(app);
-    invoke_method_with_params_timeout(&runner, "desktop.data", Value::Object(args), Duration::from_secs(3600)).await
+    let timeout = desktop_data_timeout(&action);
+    invoke_method_with_params_timeout(&runner, "desktop.data", Value::Object(args), timeout).await
 }
 
 #[tauri::command]
@@ -917,8 +1042,8 @@ async fn profile_cookies_export_with_runner<R: SidecarRunner>(
     destination_path: String,
     format: String,
 ) -> Result<SidecarCommandSuccess, SidecarCommandError> {
-    validate_non_empty_arg("profile id", &profile_id)?;
-    validate_non_empty_arg("cookie export destination path", &destination_path)?;
+    validate_bounded_non_empty_arg("profile id", &profile_id, MAX_PROFILE_PACKAGE_ARGUMENT_CHARS)?;
+    validate_path_arg("cookie export destination path", &destination_path, MAX_PROFILE_PACKAGE_ARGUMENT_CHARS)?;
     validate_cookie_export_format(&format)?;
     invoke_method_with_params_timeout(
         runner,
@@ -940,8 +1065,8 @@ async fn profile_cookies_replace_with_runner<R: SidecarRunner>(
     profile_id: String,
     source_path: String,
 ) -> Result<SidecarCommandSuccess, SidecarCommandError> {
-    validate_non_empty_arg("profile id", &profile_id)?;
-    validate_non_empty_arg("cookie import source path", &source_path)?;
+    validate_bounded_non_empty_arg("profile id", &profile_id, MAX_PROFILE_PACKAGE_ARGUMENT_CHARS)?;
+    validate_path_arg("cookie import source path", &source_path, MAX_PROFILE_PACKAGE_ARGUMENT_CHARS)?;
     invoke_method_with_params_timeout(
         runner,
         "portability.cookies.replace",
@@ -966,7 +1091,7 @@ async fn profile_package_export_with_runner<R: SidecarRunner>(
         &profile_id,
         MAX_PROFILE_PACKAGE_ARGUMENT_CHARS,
     )?;
-    validate_bounded_non_empty_arg(
+    validate_path_arg(
         "profile package destination path",
         &destination_path,
         MAX_PROFILE_PACKAGE_ARGUMENT_CHARS,
@@ -989,7 +1114,7 @@ async fn profile_package_import_with_runner<R: SidecarRunner>(
     store_root: String,
     source_path: String,
 ) -> Result<SidecarCommandSuccess, SidecarCommandError> {
-    validate_bounded_non_empty_arg(
+    validate_path_arg(
         "profile package source path",
         &source_path,
         MAX_PROFILE_PACKAGE_ARGUMENT_CHARS,
@@ -1401,6 +1526,17 @@ fn validate_bounded_non_empty_arg(
     Ok(())
 }
 
+fn validate_path_arg(label: &str, value: &str, max_chars: usize) -> Result<(), SidecarCommandError> {
+    validate_bounded_non_empty_arg(label, value, max_chars)?;
+    if value.chars().any(|ch| ch.is_control()) {
+        return Err(bridge_error(
+            SIDECAR_PROTOCOL_ERROR,
+            &format!("The {label} argument contains unsupported characters."),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_cookie_export_format(format: &str) -> Result<(), SidecarCommandError> {
     validate_non_empty_arg("cookie export format", format)?;
     match format {
@@ -1447,18 +1583,35 @@ async fn invoke_method_with_params_timeout<R: SidecarRunner>(
     })?;
 
     let started = Instant::now();
-    let output = match runner.run(request_line, timeout).await {
-        Ok(output) => output,
-        Err(error) => {
-            return Err(map_runner_error(
-                error,
+    let (output, error) = match runner.run(request_line, timeout).await {
+        Ok(output) => (Some(output), None),
+        Err(SidecarRunnerError::WithStderr(inner, stderr)) => (None, Some((*inner, stderr))),
+        Err(error) => (None, Some((error, String::new()))),
+    };
+    if let Some((error, stderr)) = error {
+        if !stderr.is_empty() {
+            persist_sidecar_stderr_diagnostics(
+                runner.diagnostics_store(),
+                &stderr,
                 method,
                 &request_id,
-                runner.diagnostics_store(),
-                duration_ms(started.elapsed()),
-            ));
+            ).await;
         }
-    };
+        let output = SidecarProcessOutput {
+            exit_code: None,
+            stdout: String::new(),
+            stderr,
+        };
+        return Err(map_runner_error(
+            error,
+            method,
+            &request_id,
+            &output,
+            runner.diagnostics_store(),
+            duration_ms(started.elapsed()),
+        ).await);
+    }
+    let output = output.expect("either output or error is produced");
     let bridge_duration_ms = duration_ms(started.elapsed());
 
     if let Some(outcome) = persist_sidecar_stderr_diagnostics(
@@ -1466,7 +1619,7 @@ async fn invoke_method_with_params_timeout<R: SidecarRunner>(
         &output.stderr,
         method,
         &request_id,
-    ) {
+    ).await {
         if outcome.malformed_lines > 0 {
             let error = bridge_error(
                 SIDECAR_PROTOCOL_ERROR,
@@ -1480,7 +1633,7 @@ async fn invoke_method_with_params_timeout<R: SidecarRunner>(
                 &output,
                 runner.diagnostics_store(),
                 bridge_duration_ms,
-            );
+            ).await;
         }
     }
 
@@ -1490,7 +1643,7 @@ async fn invoke_method_with_params_timeout<R: SidecarRunner>(
         &request_id,
         runner.diagnostics_store(),
         bridge_duration_ms,
-    )
+    ).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1513,7 +1666,7 @@ struct SidecarErrorEnvelope {
     detail_ref: String,
 }
 
-fn parse_process_output(
+async fn parse_process_output(
     output: SidecarProcessOutput,
     method: &str,
     request_id: &str,
@@ -1533,7 +1686,7 @@ fn parse_process_output(
             &output,
             diagnostics_store,
             bridge_duration_ms,
-        );
+        ).await;
         return Err(error);
     }
 
@@ -1557,26 +1710,29 @@ fn parse_process_output(
             &output,
             diagnostics_store,
             bridge_duration_ms,
-        );
+        ).await;
         return Err(error);
     }
 
-    let envelope: SidecarEnvelope = serde_json::from_str(stdout_lines[0]).map_err(|_| {
-        let error = bridge_error(
-            SIDECAR_PROTOCOL_ERROR,
-            "The Python sidecar returned malformed JSON.",
-        );
-        log_bridge_failure(
-            method,
-            request_id,
-            &error,
-            output.exit_code,
-            &output,
-            diagnostics_store,
-            bridge_duration_ms,
-        );
-        error
-    })?;
+    let envelope: SidecarEnvelope = match serde_json::from_str(stdout_lines[0]) {
+        Ok(envelope) => envelope,
+        Err(_) => {
+            let error = bridge_error(
+                SIDECAR_PROTOCOL_ERROR,
+                "The Python sidecar returned malformed JSON.",
+            );
+            log_bridge_failure(
+                method,
+                request_id,
+                &error,
+                output.exit_code,
+                &output,
+                diagnostics_store,
+                bridge_duration_ms,
+            ).await;
+            return Err(error);
+        }
+    };
 
     validate_envelope(
         envelope,
@@ -1585,10 +1741,10 @@ fn parse_process_output(
         &output,
         diagnostics_store,
         bridge_duration_ms,
-    )
+    ).await
 }
 
-fn validate_envelope(
+async fn validate_envelope(
     envelope: SidecarEnvelope,
     method: &str,
     request_id: &str,
@@ -1610,7 +1766,7 @@ fn validate_envelope(
             output,
             diagnostics_store,
             bridge_duration_ms,
-        );
+        ).await;
         return Err(error);
     }
 
@@ -1627,7 +1783,7 @@ fn validate_envelope(
             output,
             diagnostics_store,
             bridge_duration_ms,
-        );
+        ).await;
         return Err(error);
     };
 
@@ -1644,7 +1800,7 @@ fn validate_envelope(
             output,
             diagnostics_store,
             bridge_duration_ms,
-        );
+        ).await;
         return Err(error);
     };
 
@@ -1661,7 +1817,7 @@ fn validate_envelope(
             output,
             diagnostics_store,
             bridge_duration_ms,
-        );
+        ).await;
         return Err(error);
     };
 
@@ -1679,7 +1835,7 @@ fn validate_envelope(
                 output,
                 diagnostics_store,
                 bridge_duration_ms,
-            );
+            ).await;
             return Err(error);
         };
 
@@ -1696,7 +1852,7 @@ fn validate_envelope(
                 output,
                 diagnostics_store,
                 bridge_duration_ms,
-            );
+            ).await;
             return Err(error);
         }
 
@@ -1720,7 +1876,7 @@ fn validate_envelope(
                 output,
                 diagnostics_store,
                 bridge_duration_ms,
-            );
+            ).await;
             return Err(error);
         };
 
@@ -1733,14 +1889,8 @@ fn validate_envelope(
     }
 }
 
-fn map_runner_error(
-    error: SidecarRunnerError,
-    method: &str,
-    request_id: &str,
-    diagnostics_store: Option<&DiagnosticStore>,
-    bridge_duration_ms: f64,
-) -> SidecarCommandError {
-    let mapped = match error {
+fn map_runner_error_kind(error: SidecarRunnerError) -> SidecarCommandError {
+    match error {
         SidecarRunnerError::Configuration => bridge_error(
             SIDECAR_CONFIGURATION_ERROR,
             &format!(
@@ -1756,25 +1906,44 @@ fn map_runner_error(
             "The Python sidecar did not respond before the bridge timeout.",
         ),
         SidecarRunnerError::Locked => bridge_error("VAULT_LOCKED", "Unlock ThePrivator to access profiles."),
+        SidecarRunnerError::Protocol => bridge_error(
+            SIDECAR_PROTOCOL_ERROR,
+            "The Python sidecar returned an invalid vault response.",
+        ),
+        SidecarRunnerError::Cancelled => bridge_error(
+            SIDECAR_TIMEOUT,
+            "The sidecar request was cancelled before it completed.",
+        ),
+        // Preserve the supervisor's structured failure code and message instead
+        // of collapsing it into a generic process I/O error.
+        SidecarRunnerError::AutomationApiStop(error) => error,
+        SidecarRunnerError::WithStderr(inner, _) => map_runner_error_kind(*inner),
         SidecarRunnerError::Io => bridge_error(
             SIDECAR_PROCESS_ERROR,
             "The Rust bridge could not complete sidecar process I/O.",
         ),
-    };
+    }
+}
+
+async fn map_runner_error(
+    error: SidecarRunnerError,
+    method: &str,
+    request_id: &str,
+    output: &SidecarProcessOutput,
+    diagnostics_store: Option<&DiagnosticStore>,
+    bridge_duration_ms: f64,
+) -> SidecarCommandError {
+    let mapped = map_runner_error_kind(error);
 
     log_bridge_failure(
         method,
         request_id,
         &mapped,
         None,
-        &SidecarProcessOutput {
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-        },
+        output,
         diagnostics_store,
         bridge_duration_ms,
-    );
+    ).await;
     mapped
 }
 
@@ -1805,16 +1974,25 @@ fn duration_ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
-fn persist_sidecar_stderr_diagnostics(
+async fn persist_sidecar_stderr_diagnostics(
     diagnostics_store: Option<&DiagnosticStore>,
     stderr: &str,
     method: &str,
     request_id: &str,
 ) -> Option<StderrPersistOutcome> {
-    diagnostics_store.map(|store| store.append_sidecar_stderr_events(stderr, method, request_id))
+    let store = diagnostics_store?.clone();
+    let stderr = stderr.to_string();
+    let method = method.to_string();
+    let request_id = request_id.to_string();
+    // Disk I/O must not occupy a Tokio worker on the IPC path.
+    tokio::task::spawn_blocking(move || {
+        store.append_sidecar_stderr_events(&stderr, &method, &request_id)
+    })
+    .await
+    .ok()
 }
 
-fn log_bridge_failure(
+async fn log_bridge_failure(
     method: &str,
     request_id: &str,
     error: &SidecarCommandError,
@@ -1844,8 +2022,9 @@ fn log_bridge_failure(
         stderr_lines,
     );
 
-    if let Some(store) = diagnostics_store {
-        store.append_event(event.clone());
+    if let Some(store) = diagnostics_store.cloned() {
+        let event_to_write = event.clone();
+        let _ = tokio::task::spawn_blocking(move || store.append_event(event_to_write)).await;
     }
 
     eprintln!(
@@ -2499,6 +2678,17 @@ mod tests {
     }
 
     #[test]
+    fn only_vault_seal_and_restore_actions_get_the_long_desktop_budget() {
+        assert_eq!(desktop_data_timeout("vault.enable"), DESKTOP_DATA_VAULT_TIMEOUT);
+        assert_eq!(desktop_data_timeout("vault.unlock"), DESKTOP_DATA_VAULT_TIMEOUT);
+        assert_eq!(desktop_data_timeout("vault.lock"), DESKTOP_DATA_VAULT_TIMEOUT);
+        assert_eq!(desktop_data_timeout("vault.disable"), DESKTOP_DATA_VAULT_TIMEOUT);
+        // Read-only and unknown vault actions must not inherit the 900s budget.
+        assert_eq!(desktop_data_timeout("vault.status"), DESKTOP_DATA_TIMEOUT);
+        assert_eq!(desktop_data_timeout("vault.unknown"), DESKTOP_DATA_TIMEOUT);
+    }
+
+    #[test]
     fn health_status_stderr_diagnostic_is_persisted_without_store_root_param() {
         let store = temp_diagnostics_store();
         let runner = FakeRunner::with_diagnostics(FakeMode::HealthSuccess, store.clone());
@@ -2648,6 +2838,37 @@ mod tests {
         assert!(error.recoverable);
         assert_eq!(error.detail_ref, "sidecar-test-detail");
         assert_eq!(runner.last_request()["method"], "diagnostics.fail");
+
+        // Authoritative vault response handling (#76/#150/#166): a failed
+        // unlock must keep the live key, sessionKey is stripped on all
+        // branches, and a non-object result must not panic the state lock.
+        let key = Some("live-session-key".to_string());
+        let mut guard = key.clone();
+        let mut failed_unlock = json!({
+            "ok": false,
+            "error": { "code": "VAULT_PASSWORD_INVALID", "message": "bad", "recoverable": true, "detailRef": "sidecar-x", "sessionKey": "leak" }
+        });
+        apply_vault_response(&mut failed_unlock, "vault.unlock", true, &key, Some(&mut guard))
+            .expect("failed unlock is handled");
+        assert_eq!(guard, key);
+        assert!(failed_unlock["error"].get("sessionKey").is_none());
+
+        let mut locked_response = json!({ "ok": true, "result": { "sessionKey": "fresh-key" } });
+        apply_vault_response(&mut locked_response, "vault.unlock", true, &key, Some(&mut guard))
+            .expect("successful unlock is handled");
+        assert_eq!(guard.as_deref(), Some("fresh-key"));
+        assert!(locked_response["result"].get("sessionKey").is_none());
+
+        let mut seal = json!({ "ok": true, "result": {} });
+        apply_vault_response(&mut seal, "vault.lock", true, &key, Some(&mut guard))
+            .expect("seal is handled");
+        assert_eq!(guard, None);
+
+        let mut bad_status = json!({ "ok": true, "result": "not-an-object" });
+        assert_eq!(
+            apply_vault_response(&mut bad_status, "vault.status", true, &key, None),
+            Err(SidecarRunnerError::Protocol)
+        );
     }
 
     #[test]
@@ -3444,6 +3665,31 @@ mod tests {
         assert!(error.message.contains("source path"));
         assert!(!error.message.contains("/app/data/root"));
         assert!(!runner.was_called());
+
+        let too_long = "x".repeat(MAX_PROFILE_PACKAGE_ARGUMENT_CHARS + 1);
+        for (label, path, fragment) in [
+            ("overlong cookie export path", too_long.clone(), "exceeds"),
+            ("control char in cookie export path", "/tmp/bad\0path".to_string(), "unsupported characters"),
+        ] {
+            let bounded = FakeRunner::new(FakeMode::HealthSuccess);
+            let error = run_profile_cookies_export(
+                &bounded,
+                "/app/data/root",
+                "profile-id",
+                &path,
+                COOKIE_FORMAT_THEPRIVATOR_JSON,
+            )
+            .expect_err(label);
+            assert_eq!(error.code, SIDECAR_PROTOCOL_ERROR, "{label}");
+            assert!(error.message.contains(fragment), "{label}");
+            assert!(!bounded.was_called(), "{label}");
+        }
+        let bounded = FakeRunner::new(FakeMode::HealthSuccess);
+        let error = run_profile_cookies_replace(&bounded, "/app/data/root", "profile-id", &too_long)
+            .expect_err("overlong cookie import path is rejected");
+        assert_eq!(error.code, SIDECAR_PROTOCOL_ERROR);
+        assert!(error.message.contains("exceeds"));
+        assert!(!bounded.was_called());
     }
 
     #[test]
@@ -3791,16 +4037,24 @@ mod tests {
             .iter()
             .filter(|permission| permission.get("identifier") == Some(&json!("shell:allow-spawn")))
             .collect();
-        assert_eq!(spawn_permissions.len(), 1);
-        let allow = spawn_permissions[0]["allow"]
-            .as_array()
-            .expect("shell spawn allowlist is an array");
-        assert_eq!(allow.len(), 1);
-        assert_eq!(allow[0]["name"], SIDECAR_EXTERNAL_BIN);
-        assert_eq!(allow[0]["sidecar"], true);
+        // The renderer has no shell.spawn authority at all: all sidecar launches
+        // go through Rust typed commands, which are not ACL-gated.
+        assert!(spawn_permissions.is_empty());
+
+        let config: Value = serde_json::from_str(
+            &fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json"))
+                .expect("tauri config is readable"),
+        )
+        .expect("tauri config is valid JSON");
+        let csp = config["app"]["security"]["csp"]
+            .as_str()
+            .expect("a strict CSP is configured");
+        assert!(csp.contains("script-src 'self'"));
+        assert!(csp.contains("connect-src"));
 
         let serialized = serde_json::to_string(&capability).expect("capability serializes");
         for forbidden in [
+            "shell:allow-spawn",
             "fs:",
             "opener:",
             "shell:allow-open",
