@@ -25,6 +25,10 @@ from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 from . import chromium, cookies
 from .desktop_data import sync_directory
 from .profile_sections import normalize_launch, normalize_organization
+# Exported packages and their unpacked payloads carry live cookie/session
+# material; the sync store's owner-only restriction must cover them on
+# Windows too, where os.chmod does not touch inherited ACEs.
+from .sync.folder_store import restrict_owner_only
 from .profiles import (
     MAX_PROFILE_NAME_LENGTH,
     ProfileRecord,
@@ -479,7 +483,11 @@ def _write_package_archive(
                     archive.write(item.source_path, f"{PAYLOAD_PREFIX}{item.relative_path}")
             output.flush()
             os.fsync(output.fileno())
+        # os.chmod is not a security boundary on Windows; a package holds the
+        # user's session cookies, so restrict the real DACL too.
+        restrict_owner_only(temporary, 0o600)
         os.replace(temporary, destination)
+        restrict_owner_only(destination, 0o600)
         sync_directory(destination.parent)
     except (OSError, zipfile.BadZipFile) as exc:
         raise SidecarError(
@@ -998,6 +1006,7 @@ def _stage_and_verify_payload_members(
                         break
                     digest.update(chunk)
                     destination.write(chunk)
+            restrict_owner_only(target, 0o600)
         except (OSError, zipfile.BadZipFile) as exc:
             raise PackageValidationError(
                 code=PORTABILITY_PACKAGE_READ_FAILED,
@@ -1071,8 +1080,9 @@ def _copy_directory_contents(source: Path, destination: Path) -> None:
                 _copy_directory_contents(entry_path, target_path)
             elif entry.is_file(follow_symlinks=False):
                 shutil.copy2(entry_path, target_path, follow_symlinks=False)
-                if os.name == "posix":
-                    os.chmod(target_path, 0o600)
+                # 0o600 alone is meaningless on Windows; imported payloads can
+                # contain session cookies, so write the owner-only DACL too.
+                restrict_owner_only(target_path, 0o600)
             else:
                 raise PackageImportCommitError(
                     code=PORTABILITY_PACKAGE_PAYLOAD_FAILED,

@@ -1029,3 +1029,71 @@ def test_imported_payload_copy_tightens_file_and_directory_permissions(tmp_path)
     assert stat.S_IMODE(destination.stat().st_mode) == 0o700
     assert stat.S_IMODE((destination / "Default").stat().st_mode) == 0o700
     assert stat.S_IMODE((destination / "Default" / "Cookies").stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="chmod mode bits require POSIX")
+def test_export_profile_package_file_is_owner_only(tmp_path):
+    profile = create_profile_with_payload(tmp_path)
+    package_path = tmp_path / "research.tpkg"
+
+    export_profile_package(tmp_path, profile["id"], package_path)
+
+    assert stat.S_IMODE(package_path.stat().st_mode) == 0o600
+
+
+def test_export_profile_package_restricts_temporary_and_final_paths(tmp_path, monkeypatch):
+    profile = create_profile_with_payload(tmp_path)
+    package_path = tmp_path / "research.tpkg"
+    restricted = []
+    monkeypatch.setattr(
+        profile_package,
+        "restrict_owner_only",
+        lambda path, mode: restricted.append((Path(path), mode)),
+    )
+
+    export_profile_package(tmp_path, profile["id"], package_path)
+
+    # A .tpkg carries the session cookies, so both the temporary and the final
+    # path must go through the owner-only restriction the sync store uses.
+    assert {mode for _, mode in restricted} == {0o600}
+    assert Path(package_path) in {path for path, _ in restricted}
+    assert any(path != package_path for path, _ in restricted)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="chmod mode bits require POSIX")
+def test_import_restores_payload_files_owner_only(tmp_path):
+    source_profile = create_profile_with_payload(tmp_path, name="Research")
+    package_path = tmp_path / "research.tpkg"
+    export_profile_package(tmp_path, source_profile["id"], package_path)
+
+    result = import_profile_package(tmp_path, package_path)
+
+    imported = next(
+        profile
+        for profile in ProfileStore(tmp_path).list()["profiles"]
+        if profile["id"] == result["profileId"]
+    )
+    imported_user_data = tmp_path / imported["storage"]["userDataDir"]
+    assert stat.S_IMODE((imported_user_data / "Default" / "Preferences").stat().st_mode) == 0o600
+    assert stat.S_IMODE((imported_user_data / "Local State").stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name == "posix", reason="DACL wiring is the Windows branch")
+def test_windows_payload_restore_routes_through_the_dacl_helper(tmp_path, monkeypatch):
+    source_profile = create_profile_with_payload(tmp_path, name="Research")
+    package_path = tmp_path / "research.tpkg"
+    export_profile_package(tmp_path, source_profile["id"], package_path)
+    restricted = []
+    monkeypatch.setattr(
+        profile_package,
+        "restrict_owner_only",
+        lambda path, mode: restricted.append((Path(path), mode)),
+    )
+
+    import_profile_package(tmp_path, package_path)
+
+    # On Windows os.chmod cannot restrict imported cookie/session files; every
+    # unpacked payload file must be routed to the owner-only DACL helper.
+    assert {mode for _, mode in restricted} == {0o600}
+    restricted_names = {path.name for path, _ in restricted}
+    assert {"Preferences", "Local State"} <= restricted_names

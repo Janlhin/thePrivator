@@ -432,3 +432,40 @@ def test_netscape_leading_dot_honors_host_only(
     database = root / profile["storage"]["userDataDir"] / "Default" / "Network" / "Cookies"
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT host_key FROM cookies").fetchall() == [(expected_domain,)]
+
+
+def _seed_export_profile(tmp_path):
+    root = tmp_path / "store"
+    profile = ProfileStore(root).create("Synthetic")["profile"]
+    source = tmp_path / "input.json"
+    source.write_text(json.dumps([browser_cookie()]))
+    cookies.replace_cookies(root, profile["id"], source)
+    return profile
+
+
+@pytest.mark.skipif(os.name != "posix", reason="chmod mode bits require POSIX")
+def test_export_file_is_written_owner_only(tmp_path):
+    profile = _seed_export_profile(tmp_path)
+    destination = tmp_path / "output.json"
+
+    cookies.export_cookies(tmp_path / "store", profile["id"], destination, "json")
+
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+
+
+def test_export_restricts_temporary_and_final_paths_on_every_platform(tmp_path, monkeypatch):
+    profile = _seed_export_profile(tmp_path)
+    destination = tmp_path / "output.json"
+    restricted = []
+    monkeypatch.setattr(
+        cookies, "restrict_owner_only", lambda path, mode: restricted.append((path, mode))
+    )
+
+    cookies.export_cookies(tmp_path / "store", profile["id"], destination, "json")
+
+    # The temporary that became the final file is restricted under both names,
+    # which is what keeps the export owner-only between write and rename on
+    # Windows, where os.chmod never touches inherited ACEs.
+    assert {mode for _, mode in restricted} == {0o600}
+    assert destination in {path for path, _ in restricted}
+    assert any(path != destination and path.name.startswith(".output.json") for path, _ in restricted)

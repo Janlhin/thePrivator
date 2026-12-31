@@ -418,3 +418,34 @@ def test_windows_objects_are_restricted_to_the_current_user(store):
     if domain:
         assert domain.casefold() == os.environ.get("USERDOMAIN", "").casefold()
     assert "(I)" not in ace_lines[0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the DACL branch is Windows-only")
+def test_restrict_owner_only_routes_windows_paths_to_the_dacl_helper(tmp_path, monkeypatch):
+    from theprivator_sidecar.sync import folder_store
+
+    target = tmp_path / "session.json"
+    target.write_bytes(b"payload")
+    seen = []
+    monkeypatch.setattr(folder_store, "_restrict_windows_acl", lambda path: seen.append(path))
+
+    folder_store.restrict_owner_only(target, 0o600)
+
+    assert seen == [target]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="chmod mode bits require POSIX")
+def test_restrict_owner_only_routes_posix_paths_to_mode_bits(tmp_path, monkeypatch):
+    from theprivator_sidecar.sync import folder_store
+
+    target = tmp_path / "session.json"
+    target.write_bytes(b"payload")
+    monkeypatch.setattr(
+        folder_store,
+        "_restrict_windows_acl",
+        lambda path: pytest.fail("POSIX paths must not touch the Windows DACL helper"),
+    )
+
+    folder_store.restrict_owner_only(target, 0o600)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600

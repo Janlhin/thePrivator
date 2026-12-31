@@ -22,6 +22,9 @@ from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 from . import chromium
 from .desktop_data import sync_directory
 from .profiles import ProfileRecord, ProfileStore
+# Exported cookie files hold live session credentials; the same owner-only
+# restriction the sync store uses must cover them on Windows too.
+from .sync.folder_store import restrict_owner_only
 from .protocol import (
     INVALID_REQUEST,
     JsonObject,
@@ -980,7 +983,13 @@ def _write_export_file(destination_path: Union[str, Path], content: str) -> None
             handle.write(content.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
+        # os.chmod is not a security boundary on Windows, so the exported
+        # session file needs a real owner-only DACL on both the temporary and
+        # the final path (rename keeps the inode's ACL, the second call keeps
+        # the contract explicit if the two ever diverge).
+        restrict_owner_only(temporary, 0o600)
         os.replace(temporary, path)
+        restrict_owner_only(path, 0o600)
         sync_directory(path.parent)
     except OSError as exc:
         raise SidecarError(
