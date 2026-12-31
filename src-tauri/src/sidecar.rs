@@ -66,6 +66,13 @@ const MAX_PROFILE_PACKAGE_ARGUMENT_CHARS: usize = 4096;
 // Bounded desktop budget; abandoned IPC futures cancel their blocking exchange
 // cooperatively instead of pinning a worker for an hour.
 const DESKTOP_DATA_TIMEOUT: Duration = Duration::from_secs(120);
+// vault.enable/unlock/lock/disable seal or restore the whole profile store
+// through desktop.data, and a large store can legitimately exceed the 120s
+// CRUD budget -- cutting it off would surface as a spurious "unlock failed"
+// while the sidecar is still working. 15 minutes keeps the abandoned-future
+// guarantee (a dead future no longer pins a worker for an hour) while leaving
+// headroom for slow disks; the non-vault desktop actions stay at 120s.
+const DESKTOP_DATA_VAULT_TIMEOUT: Duration = Duration::from_secs(900);
 
 const COOKIE_FORMAT_THEPRIVATOR_JSON: &str = "theprivator-json";
 
@@ -347,7 +354,12 @@ pub async fn desktop_data(app: tauri::AppHandle, action: String, params: Value) 
     args.insert("action".into(), json!(action));
     args.insert("storeRoot".into(), json!(resolve_profile_store_root(&app)?));
     let runner = TauriSidecarRunner::new(app);
-    invoke_method_with_params_timeout(&runner, "desktop.data", Value::Object(args), DESKTOP_DATA_TIMEOUT).await
+    let timeout = if action.starts_with("vault.") {
+        DESKTOP_DATA_VAULT_TIMEOUT
+    } else {
+        DESKTOP_DATA_TIMEOUT
+    };
+    invoke_method_with_params_timeout(&runner, "desktop.data", Value::Object(args), timeout).await
 }
 
 #[tauri::command]
