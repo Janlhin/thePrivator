@@ -5,6 +5,19 @@ import { fileURLToPath } from "node:url";
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SIDECAR_EXTERNAL_BIN = "binaries/theprivator-sidecar";
+// Keep this list verbatim in sync with src-tauri/capabilities/default.json.
+// shell:allow-spawn was removed from the capability when the sidecar IPC was
+// locked down; the gate must fail if it ever reappears.
+const FIXED_CAPABILITY_PERMISSION_IDS = Object.freeze([
+  "core:default",
+  "core:window:default",
+  "core:window:allow-start-dragging",
+  "core:window:allow-minimize",
+  "core:window:allow-toggle-maximize",
+  "core:window:allow-close",
+  "dialog:allow-open",
+  "dialog:allow-save",
+]);
 const EXTENSION = process.platform === "win32" ? ".exe" : "";
 const PACKAGE_ARTIFACT_EXTENSIONS = new Set([
   ".AppImage",
@@ -199,14 +212,20 @@ function assertTauriConfig() {
     iconDimensions,
   );
 
-  const shellPermission = capability.permissions?.find(
-    (permission) => typeof permission === "object" && permission.identifier === "shell:allow-spawn",
+  const permissionIds = (capability.permissions ?? []).map(
+    (permission) => (typeof permission === "string" ? permission : permission?.identifier),
   );
-  assert(shellPermission, "Default Tauri capability must grant shell:allow-spawn for the sidecar.");
-  const allowedSidecar = shellPermission.allow?.some(
-    (entry) => entry?.name === SIDECAR_EXTERNAL_BIN && entry?.sidecar === true,
+  assert(
+    !permissionIds.includes("shell:allow-spawn"),
+    "Default Tauri capability must not grant shell:allow-spawn; the sidecar IPC no longer uses it.",
+    permissionIds,
   );
-  assert(allowedSidecar, `Default Tauri capability must allow ${SIDECAR_EXTERNAL_BIN} as a sidecar.`);
+  assert(
+    JSON.stringify([...permissionIds].sort()) ===
+      JSON.stringify([...FIXED_CAPABILITY_PERMISSION_IDS].sort()),
+    "Default Tauri capability permissions must exactly match the fixed core/window/dialog set.",
+    { permissions: [...permissionIds].sort(), expected: [...FIXED_CAPABILITY_PERMISSION_IDS].sort() },
+  );
 
   return { externalBin: SIDECAR_EXTERNAL_BIN, icon: "icons/icon.png", targets: tauriConfig.bundle?.targets };
 }

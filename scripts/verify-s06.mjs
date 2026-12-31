@@ -35,7 +35,10 @@ const ALLOWED_STRING_PERMISSIONS = Object.freeze([
   "dialog:allow-open",
   "dialog:allow-save",
 ]);
-const ALLOWED_PERMISSION_IDS = Object.freeze([...ALLOWED_STRING_PERMISSIONS, "shell:allow-spawn"]);
+// shell:allow-spawn was removed from the capability when the sidecar IPC was
+// locked down; the gate must fail if it ever reappears (see the object-permission
+// rejection below), not merely when the fixed set drifts.
+const ALLOWED_PERMISSION_IDS = ALLOWED_STRING_PERMISSIONS;
 const ALLOWED_STRING_PERMISSION_SET = new Set(ALLOWED_STRING_PERMISSIONS);
 const VENV_PYTHON =
   process.platform === "win32"
@@ -1332,30 +1335,12 @@ export function assertTauriGuardrails(options = {}) {
       permissionIds.push(permission);
       continue;
     }
-    if (permission && typeof permission === "object" && permission.identifier === "shell:allow-spawn") {
-      const allow = permission.allow;
-      const allowedSidecars = Array.isArray(allow)
-        ? allow.filter(
-            (entry) =>
-              entry?.name === SIDECAR_EXTERNAL_BIN && entry?.sidecar === true && Object.keys(entry).length === 2,
-          )
-        : [];
-      assert(
-        Array.isArray(allow) && allow.length === 1 && allowedSidecars.length === 1,
-        "Default capability widened shell:allow-spawn beyond the fixed sidecar.",
-        {
-          code: "S06_CAPABILITY_WIDENED",
-          identifier: permission.identifier,
-        },
-        { rootDir },
-      );
-      permissionIds.push(permission.identifier);
-      continue;
-    }
 
     const identifier = typeof permission === "string" ? permission : permission?.identifier;
     fail(
-      "Default capability widened filesystem/shell/dialog/window authority for S06.",
+      identifier === "shell:allow-spawn"
+        ? "Default capability must not grant shell:allow-spawn; the sidecar IPC no longer uses it."
+        : "Default capability widened filesystem/shell/dialog/window authority for S06.",
       {
         code: "S06_CAPABILITY_WIDENED",
         identifier: identifier ?? "unknown",
@@ -1367,7 +1352,7 @@ export function assertTauriGuardrails(options = {}) {
   assert(
     permissionIds.length === ALLOWED_PERMISSION_IDS.length &&
       ALLOWED_PERMISSION_IDS.every((permissionId) => permissionIds.includes(permissionId)),
-    "Default capability must contain only the fixed core/dialog/window permissions and shell:allow-spawn.",
+    "Default capability must contain exactly the fixed core/window/dialog permissions.",
     {
       code: "S06_CAPABILITY_DRIFT",
       permissions: permissionIds,

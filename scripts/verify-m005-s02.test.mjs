@@ -53,9 +53,13 @@ function seedCapabilityRoot({ permissions, readme } = {}) {
 
   const defaultPermissions = [
     "core:default",
+    "core:window:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
     "dialog:allow-open",
     "dialog:allow-save",
-    { identifier: "shell:allow-spawn", allow: [{ name: "binaries/theprivator-sidecar", sidecar: true }] },
   ];
 
   writeJson(join(root, "src-tauri", "capabilities", "default.json"), {

@@ -562,38 +562,34 @@ export function assertM005CapabilityConfig({ rootDir = ROOT_DIR } = {}) {
   for (const permission of permissions) {
     assertNoForbiddenCapability(permission);
     const identifier = permissionIdentifier(permission);
-    if (identifier === "shell:allow-spawn") {
-      assert(
-        permission && typeof permission === "object" && !Array.isArray(permission),
-        "shell:allow-spawn must stay scoped by an allowlist object.",
-        {
-          phase: "capability",
-        },
-      );
-      const allow = permission.allow;
-      const allowedSidecars = Array.isArray(allow)
-        ? allow.filter((entry) => entry?.name === SIDECAR_EXTERNAL_BIN && entry?.sidecar === true)
-        : [];
-      assert(
-        Array.isArray(allow) && allow.length === 1 && allowedSidecars.length === 1,
-        "shell:allow-spawn must allow only the packaged sidecar.",
-        {
-          phase: "capability",
-          identifier,
-        },
-      );
-    }
+    assert(
+      identifier !== "shell:allow-spawn",
+      "Default capability must not grant shell:allow-spawn; the sidecar IPC no longer uses it.",
+      {
+        phase: "capability",
+        identifier,
+      },
+    );
     permissionIds.push(identifier);
   }
 
-  const sortedIds = [...permissionIds].sort();
-  const expectedIds = ["core:default", "dialog:allow-open", "dialog:allow-save", "shell:allow-spawn"].sort();
+  // Keep this list verbatim in sync with src-tauri/capabilities/default.json.
+  const expectedIds = [
+    "core:default",
+    "core:window:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "dialog:allow-open",
+    "dialog:allow-save",
+  ].sort();
   assert(
-    JSON.stringify(sortedIds) === JSON.stringify(expectedIds),
-    "Default capability must contain only core, dialog open/save, and fixed sidecar spawn permissions.",
+    JSON.stringify([...permissionIds].sort()) === JSON.stringify(expectedIds),
+    "Default capability must contain exactly the fixed core/window and dialog open/save permissions.",
     {
       phase: "capability",
-      permissions: sortedIds,
+      permissions: [...permissionIds].sort(),
     },
   );
 
@@ -671,7 +667,7 @@ export function assertM005CapabilityConfig({ rootDir = ROOT_DIR } = {}) {
   );
 
   return {
-    permissions: sortedIds,
+    permissions: [...permissionIds].sort(),
     dialogPlugin: "registered",
     filesystemAuthority: "absent",
     shellOpenAuthority: "absent",

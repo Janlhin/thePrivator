@@ -109,11 +109,18 @@ const S04_SOURCE_GUARD_FILES = Object.freeze([
   "src-tauri/src/sidecar.rs",
 ]);
 
+// Keep this list verbatim in sync with src-tauri/capabilities/default.json.
+// shell:allow-spawn was removed from the capability when the sidecar IPC was
+// locked down; the allowlist below must reject it if it ever reappears.
 const EXPECTED_CAPABILITY_PERMISSION_IDS = Object.freeze([
   "core:default",
+  "core:window:default",
+  "core:window:allow-start-dragging",
+  "core:window:allow-minimize",
+  "core:window:allow-toggle-maximize",
+  "core:window:allow-close",
   "dialog:allow-open",
   "dialog:allow-save",
-  "shell:allow-spawn",
 ]);
 
 const FIXED_TAURI_COMMANDS = Object.freeze([
@@ -2239,12 +2246,14 @@ function assertNoForbiddenCapability(permission) {
     { phase: "capability", markerClass: "shell_open_authority", identifier },
   );
   assert(
-    identifier === "core:default" ||
-      identifier === "shell:allow-spawn" ||
-      identifier === "dialog:allow-open" ||
-      identifier === "dialog:allow-save",
+    EXPECTED_CAPABILITY_PERMISSION_IDS.includes(identifier),
     "Default capability must not grant broad or unexpected dialog/core authority.",
     { phase: "capability", markerClass: "capability_widened", identifier },
+  );
+  assert(
+    identifier !== "shell:allow-spawn",
+    "Default capability must not grant shell:allow-spawn; the sidecar IPC no longer uses it.",
+    { phase: "capability", markerClass: "arbitrary_spawn", identifier },
   );
 }
 
@@ -2261,33 +2270,12 @@ export function assertM005S04CapabilityConfig({ rootDir = ROOT_DIR } = {}) {
   for (const permission of capability.permissions) {
     assertNoForbiddenCapability(permission);
     const identifier = permissionIdentifier(permission);
-    if (identifier === "shell:allow-spawn") {
-      assert(isPlainObject(permission), "shell:allow-spawn must stay scoped by an allowlist object.", {
-        phase: "capability",
-        markerClass: "arbitrary_spawn",
-      });
-      const allow = permission.allow;
-      const allowedSidecars = Array.isArray(allow)
-        ? allow.filter((entry) => entry?.name === SIDECAR_EXTERNAL_BIN && entry?.sidecar === true)
-        : [];
-      assert(
-        Array.isArray(allow) && allow.length === 1 && allowedSidecars.length === 1,
-        "shell:allow-spawn must allow only the packaged sidecar.",
-        { phase: "capability", markerClass: "arbitrary_spawn" },
-      );
-      const entryKeys = Object.keys(allow[0] ?? {}).sort();
-      assert(
-        JSON.stringify(entryKeys) === JSON.stringify(["name", "sidecar"]),
-        "shell:allow-spawn sidecar entry must remain fixed and minimal.",
-        { phase: "capability", markerClass: "arbitrary_spawn" },
-      );
-    }
     permissionIds.push(identifier);
   }
   const sortedIds = [...permissionIds].sort();
   assert(
     JSON.stringify(sortedIds) === JSON.stringify([...EXPECTED_CAPABILITY_PERMISSION_IDS].sort()),
-    "Default capability must contain only core default, dialog open/save, and fixed sidecar spawn permissions.",
+    "Default capability must contain exactly the fixed core/window and dialog open/save permissions.",
     { phase: "capability", markerClass: "capability_widened", permissions: sortedIds },
   );
 
