@@ -217,12 +217,38 @@ def seal(root: Path, config: dict, key: bytes):
         temporary.unlink(missing_ok=True)
 
 
+def _merge_restore_backup(root: Path, backup: Path) -> None:
+    # After a restore whose rollback failed, the backup is the only remaining
+    # plaintext. A retry must fold it back into the data folder instead of
+    # deleting it, or a second failed restore would destroy that copy for good.
+    for name in ITEMS:
+        source = backup / name
+        if not source.exists() and not source.is_symlink():
+            continue
+        target = root / name
+        if target.exists() or target.is_symlink():
+            # Only outside interference can leave copies in both places; keep
+            # the backup untouched and let the recovery flow intervene.
+            fail('Residual vault data is still in the restore backup and cannot be merged automatically. Run the recovery flow before unlocking.', 'VAULT_RECOVERY_REQUIRED')
+        try:
+            os.replace(source, target)
+        except OSError:
+            fail('The restore backup could not be merged back into the data folder. Run the recovery flow before unlocking.', 'VAULT_RECOVERY_REQUIRED')
+    # Every backed-up item now lives in the data folder; removing the backup
+    # cannot destroy the user's only copy.
+    shutil.rmtree(backup)
+
+
 def restore(root: Path, config: dict, key: bytes):
     if config['phase'] == 'active':
         # This is the latest data after an interrupted unlocked session.
         return
     stage = root / RESTORE_STAGE
     backup = root / RESTORE_BACKUP
+    # Merge any leftover backup from a previous failed restore back into the
+    # data folder first, so this restore never starts by deleting plaintext.
+    if backup.exists():
+        _merge_restore_backup(root, backup)
     moved: list[str] = []
     rollback_failed = False
     try:
@@ -256,10 +282,8 @@ def restore(root: Path, config: dict, key: bytes):
         # File fsync alone does not preserve their names after a power loss.
         for directory, _, _ in os.walk(stage, topdown=False):
             sync_directory(Path(directory))
-        # Move any residual plaintext aside rather than deleting it first: a
-        # failed os.replace must never destroy the user's only remaining copy.
-        if backup.exists():
-            shutil.rmtree(backup)
+        # Any leftover backup was already merged back above, so the plaintext
+        # that exists now is what this restore must carry through the commit.
         for name in ITEMS:
             target = root / name
             if target.exists() or target.is_symlink():
@@ -291,7 +315,8 @@ def restore(root: Path, config: dict, key: bytes):
                 shutil.rmtree(stage, ignore_errors=True)
         # With a failed rollback the backup is the only remaining plaintext.
         # Keep it: its presence is exactly what makes status() report
-        # recoveryRequired, so the recovery flow can still find the data.
+        # recoveryRequired, so the recovery flow can still find the data, and
+        # a retried restore merges it back at the entry instead of deleting it.
         # Deleting the stage too would destroy decrypted copies that were
         # never committed, so both directories stay until recovery cleans them.
 

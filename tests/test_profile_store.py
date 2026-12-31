@@ -993,6 +993,80 @@ def test_vault_restore_preserves_plaintext_when_replace_fails(tmp_path, monkeypa
     assert (tmp_path / "sync-state.json").read_text(encoding="utf-8") == "archived"
 
 
+def test_vault_restore_retry_keeps_backup_plaintext_when_the_retry_fails(tmp_path, monkeypatch):
+    from theprivator_sidecar import vault
+
+    ProfileStore(tmp_path).create("Secret")
+    (tmp_path / "sync-state.json").write_text("original", encoding="utf-8")
+    vault.command(tmp_path, "enable", {"password": "secret123"})
+    # Residual plaintext like the one a failed rollback leaves behind.
+    (tmp_path / "profile-store").mkdir(mode=0o700)
+    (tmp_path / "profile-store" / "profiles.json").write_text("keep-me", encoding="utf-8")
+    (tmp_path / "sync-state.json").write_text("keep-me", encoding="utf-8")
+    real_replace = vault.os.replace
+
+    def fail_every_plaintext_move(source, destination, *args, **kwargs):
+        if Path(destination).parent == tmp_path:
+            raise OSError("simulated replace failure")
+        return real_replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(vault.os, "replace", fail_every_plaintext_move)
+    # First restore: every move into the store fails, and so does the rollback,
+    # so the backup stays behind as the only remaining plaintext.
+    with pytest.raises(SidecarError):
+        vault.command(tmp_path, "unlock", {"password": "secret123"})
+    backup = tmp_path / ".vault-restore-previous"
+    assert backup.exists()
+    assert (backup / "profile-store" / "profiles.json").read_text(encoding="utf-8") == "keep-me"
+    assert (backup / "sync-state.json").read_text(encoding="utf-8") == "keep-me"
+    assert vault.status(tmp_path)["recoveryRequired"] is True
+
+    # Retrying must refuse to start while the backup cannot be merged, and it
+    # must never delete the backup first: the old code wiped the only copy at
+    # the entry and then lost it for good when this restore failed again.
+    with pytest.raises(SidecarError):
+        vault.command(tmp_path, "unlock", {"password": "secret123"})
+    assert backup.exists()
+    assert (backup / "profile-store" / "profiles.json").read_text(encoding="utf-8") == "keep-me"
+    assert (backup / "sync-state.json").read_text(encoding="utf-8") == "keep-me"
+    assert vault.status(tmp_path)["recoveryRequired"] is True
+
+
+def test_vault_restore_retry_merges_residual_backup_into_restored_data(tmp_path, monkeypatch):
+    from theprivator_sidecar import vault
+
+    ProfileStore(tmp_path).create("Secret")
+    (tmp_path / "sync-state.json").write_text("original", encoding="utf-8")
+    snapshot = (tmp_path / "profile-store" / "profiles.json").read_text(encoding="utf-8")
+    vault.command(tmp_path, "enable", {"password": "secret123"})
+    (tmp_path / "profile-store").mkdir(mode=0o700)
+    (tmp_path / "profile-store" / "profiles.json").write_text("keep-me", encoding="utf-8")
+    (tmp_path / "sync-state.json").write_text("keep-me", encoding="utf-8")
+    real_replace = vault.os.replace
+
+    def fail_every_plaintext_move(source, destination, *args, **kwargs):
+        if Path(destination).parent == tmp_path:
+            raise OSError("simulated replace failure")
+        return real_replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(vault.os, "replace", fail_every_plaintext_move)
+    with pytest.raises(SidecarError):
+        vault.command(tmp_path, "unlock", {"password": "secret123"})
+    backup = tmp_path / ".vault-restore-previous"
+    assert backup.exists()
+
+    # The retry folds the leftover backup back in and completes, so the final
+    # data matches the committed snapshot and no backup is left behind.
+    monkeypatch.undo()
+    unlocked = vault.command(tmp_path, "unlock", {"password": "secret123"})
+    assert unlocked["locked"] is False
+    assert (tmp_path / "profile-store" / "profiles.json").read_text(encoding="utf-8") == snapshot
+    assert (tmp_path / "sync-state.json").read_text(encoding="utf-8") == "original"
+    assert not backup.exists()
+    assert not (tmp_path / ".vault-restore").exists()
+    assert vault.read_config(tmp_path)["phase"] == "active"
+
+
 def test_write_profiles_fsyncs_the_store_directory(tmp_path, monkeypatch):
     from theprivator_sidecar import profiles as profile_module
 
