@@ -65,6 +65,7 @@ from .protocol import (
     PROXY_LAUNCH_ARG_UNSAFE,
     PROXY_PROOF_FAILED,
     SidecarError,
+    diagnostic_event,
 )
 from .proxy_runtime import (
     PROXY_SERVER_ARG_PREFIX,
@@ -1590,7 +1591,35 @@ def _launch_and_open_identity_audit_page(
     )
 
 
-def _verify_identity_extension_loaded(endpoint: Any) -> None:
+def _record_extension_verification_unreachable(store_root: Union[str, Path], started: float) -> None:
+    """Persist one redacted diagnostic when extension verification was skipped.
+
+    Skipped verification still ends with the browser registered as protected, so
+    the skip itself must leave a trace in the durable diagnostics log rather
+    than disappearing into a silent return.
+    """
+    from .diagnostics import append_events
+    error = SidecarError(
+        code=IDENTITY_CDP_FAILED,
+        message="Identity extension load could not be verified; CDP was unreachable.",
+    )
+    append_events(
+        store_root,
+        [
+            diagnostic_event(
+                request_id=None,
+                method="identity.extension.verify",
+                status="error",
+                duration_ms=(time.perf_counter() - started) * 1000,
+                error_code=error.code,
+                detail_ref=error.detail_ref,
+            )
+        ],
+        method="identity.extension.verify",
+    )
+
+
+def _verify_identity_extension_loaded(endpoint: Any, store_root: Union[str, Path]) -> None:
     """Fail fast when the browser silently ignores --load-extension (e.g. Chrome 159).
 
     MV3 extensions register a background service worker target; if no such
@@ -1601,9 +1630,18 @@ def _verify_identity_extension_loaded(endpoint: Any) -> None:
         from .cdp import CdpClient, _endpoint_url
     except Exception:
         return
+    started = time.perf_counter()
     try:
         url = _endpoint_url(endpoint)
-        with CdpClient(url, timeout_seconds=1.0) as client:
+        client = CdpClient(url, timeout_seconds=1.0)
+        # Only the connection handshake is allowed to fail soft: synthetic
+        # endpoints in contract tests never open a real CDP socket.
+        client.connect()
+    except Exception:
+        _record_extension_verification_unreachable(store_root, started)
+        return
+    try:
+        with client:
             deadline = time.monotonic() + 2.0
             while True:
                 targets = client.command("Target.getTargets")
@@ -1619,10 +1657,13 @@ def _verify_identity_extension_loaded(endpoint: Any) -> None:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.1)
-    except Exception:
-        # Browser CDP not reachable (e.g. contract tests with synthetic endpoints);
-        # a real launch has just used this endpoint for discovery.
-        return
+    except Exception as exc:
+        # Once CDP is connected, a polling failure means we cannot prove the
+        # extension loaded; fail fast instead of reporting a protected browser.
+        raise SidecarError(
+            code=IDENTITY_EXTENSION_FAILED,
+            message="Identity extension failed to load; the browser ignored --load-extension.",
+        ) from exc
     raise SidecarError(
         code=IDENTITY_EXTENSION_FAILED,
         message="Identity extension failed to load; the browser ignored --load-extension.",
@@ -1638,7 +1679,11 @@ def _install_new_document_identity_injection(endpoint: Any, identity_plan: Ident
         return
     try:
         url = _page_endpoint_url(endpoint)
-        script = _protector_script(identity_plan)
+        # _protector_script serializes a JSON mapping; the extension writer
+        # passes the same extension_config dict. Passing the dataclass itself
+        # would raise TypeError inside json.dumps and silently disable the
+        # data:/about:blank fallback.
+        script = _protector_script(identity_plan.extension_config)
         with CdpClient(url, timeout_seconds=2.0) as client:
             client.command("Page.enable")
             client.command("Page.addScriptToEvaluateOnNewDocument", {"source": script})

@@ -2047,3 +2047,5 @@ def test_stale_create_time_and_owner_token_never_kill_a_reused_pid(tmp_path, mon
     finally:
         registry.write({})
         chromium._stop_process_tree(browser_pid)
+
+
