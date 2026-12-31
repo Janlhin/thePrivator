@@ -224,6 +224,7 @@ def restore(root: Path, config: dict, key: bytes):
     stage = root / RESTORE_STAGE
     backup = root / RESTORE_BACKUP
     moved: list[str] = []
+    rollback_failed = False
     try:
         with (root / 'vault.bin').open('rb') as source:
             # Authenticate the entire snapshot BEFORE writing any plaintext.
@@ -278,13 +279,21 @@ def restore(root: Path, config: dict, key: bytes):
                     _remove_path(target)
                 os.replace(backup / name, target)
             except (OSError, SidecarError):
-                pass
+                # A failed rollback must never destroy the user's only remaining
+                # copy: it stays in the backup until recovery succeeds.
+                rollback_failed = True
         raise
     finally:
-        if backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
-        if stage.exists():
-            shutil.rmtree(stage, ignore_errors=True)
+        if not rollback_failed:
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+        # With a failed rollback the backup is the only remaining plaintext.
+        # Keep it: its presence is exactly what makes status() report
+        # recoveryRequired, so the recovery flow can still find the data.
+        # Deleting the stage too would destroy decrypted copies that were
+        # never committed, so both directories stay until recovery cleans them.
 
 
 def _command(root: Path, action: str, params: dict) -> dict:
