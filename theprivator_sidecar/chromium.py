@@ -1394,7 +1394,7 @@ def _launch_registered(
             )
             _apply_identity_cdp_to_endpoint_if_needed(identity_plan, endpoint)
             if extension_artifact is not None:
-                _verify_identity_extension_loaded(endpoint)
+                _verify_identity_extension_loaded(endpoint, store_root)
                 _install_new_document_identity_injection(endpoint, identity_plan)
             if after_endpoint is not None:
                 endpoint_result = after_endpoint(endpoint)

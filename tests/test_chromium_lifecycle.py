@@ -2049,3 +2049,94 @@ def test_stale_create_time_and_owner_token_never_kill_a_reused_pid(tmp_path, mon
         chromium._stop_process_tree(browser_pid)
 
 
+def _endpoint_extension_verification(monkeypatch, *, command_raises=None, connect_raises=None):
+    """Wire a stub CdpClient and return (sources, commands) the stub observed."""
+    from theprivator_sidecar.identity_runtime import IdentityRuntimePlan
+
+    plan = IdentityRuntimePlan(
+        identity_version=1,
+        preset_id=None,
+        extension_config={"userAgent": "ThePrivatorInjectionProbe/1.0"},
+        cdp_overrides={"timezoneOffset": -480},
+        launch_flags=[],
+    )
+    sources: list[str] = []
+    commands: list[str] = []
+
+    class StubClient:
+        def __init__(self, url, timeout_seconds=None):
+            self.url = url
+
+        def connect(self):
+            if connect_raises is not None:
+                raise connect_raises
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def command(self, method, params=None):
+            commands.append(method)
+            if command_raises is not None:
+                raise command_raises
+            if method == "Page.addScriptToEvaluateOnNewDocument":
+                sources.append(params["source"])
+            return {}
+
+    monkeypatch.setattr(
+        "theprivator_sidecar.cdp._page_endpoint_url",
+        lambda endpoint: "ws://127.0.0.1:9222/devtools/page/1",
+    )
+    monkeypatch.setattr(
+        "theprivator_sidecar.cdp._endpoint_url",
+        lambda endpoint: "ws://127.0.0.1:9222/devtools/browser/1",
+    )
+    monkeypatch.setattr("theprivator_sidecar.cdp.CdpClient", StubClient)
+    return plan, sources, commands
+
+
+def test_new_document_identity_injection_serializes_extension_config(monkeypatch):
+    plan, sources, _ = _endpoint_extension_verification(monkeypatch)
+    chromium._install_new_document_identity_injection(
+        "ws://127.0.0.1:9222/devtools/page/1", plan
+    )
+    # The fallback used to pass the IdentityRuntimePlan dataclass to
+    # _protector_script, whose json.dumps raised TypeError and silently
+    # disabled the data:/about:blank injection on every launch.
+    assert sources, "expected one addScriptToEvaluateOnNewDocument call"
+    assert "ThePrivatorInjectionProbe/1.0" in sources[0]
+
+
+def test_extension_verification_fails_fast_after_connected_polling_error(tmp_path, monkeypatch):
+    plan, _, _ = _endpoint_extension_verification(monkeypatch, command_raises=OSError("cdp connection dropped"))
+    monkeypatch.setattr(
+        "theprivator_sidecar.cdp._endpoint_url",
+        lambda endpoint: "ws://127.0.0.1:9222/devtools/browser/1",
+    )
+    with pytest.raises(SidecarError) as excinfo:
+        chromium._verify_identity_extension_loaded(
+            "ws://127.0.0.1:9222/devtools/browser/1", tmp_path
+        )
+    assert excinfo.value.code == IDENTITY_EXTENSION_FAILED
+    assert not (tmp_path / "profile-store" / "diagnostics" / "events.jsonl").exists()
+
+
+def test_extension_verification_connection_failure_returns_and_records_diagnostic(
+    tmp_path, monkeypatch
+):
+    _endpoint_extension_verification(monkeypatch, connect_raises=OSError("cdp unreachable"))
+    assert (
+        chromium._verify_identity_extension_loaded(
+            "ws://127.0.0.1:9222/devtools/browser/1", tmp_path
+        )
+        is None
+    )
+    log = tmp_path / "profile-store" / "diagnostics" / "events.jsonl"
+    records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    verification = [record for record in records if record.get("method") == "identity.extension.verify"]
+    assert len(verification) == 1
+    assert verification[0]["status"] == "error"
+    assert verification[0]["errorCode"] == "IDENTITY_CDP_FAILED"
+    assert verification[0]["detailRef"]
