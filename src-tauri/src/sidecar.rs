@@ -343,6 +343,17 @@ pub struct DesktopDataState {
     pub exit_ready: std::sync::atomic::AtomicBool,
 }
 
+/// Only the vault actions that seal or restore the whole profile store need
+/// the 900s budget; vault.status and any other vault.<x> action are cheap
+/// reads or quick refusals and must stay on the 120s CRUD budget.
+fn desktop_data_timeout(action: &str) -> Duration {
+    if matches!(action, "vault.enable" | "vault.unlock" | "vault.lock" | "vault.disable") {
+        DESKTOP_DATA_VAULT_TIMEOUT
+    } else {
+        DESKTOP_DATA_TIMEOUT
+    }
+}
+
 #[tauri::command]
 pub async fn desktop_data(app: tauri::AppHandle, action: String, params: Value) -> Result<SidecarCommandSuccess, SidecarCommandError> {
     if !matches!(action.as_str(), "settings.get" | "settings.save" | "storage.usage" | "machine.info" | "packages.export" | "vault.status" | "vault.enable" | "vault.unlock" | "vault.lock" | "vault.disable") {
@@ -354,11 +365,7 @@ pub async fn desktop_data(app: tauri::AppHandle, action: String, params: Value) 
     args.insert("action".into(), json!(action));
     args.insert("storeRoot".into(), json!(resolve_profile_store_root(&app)?));
     let runner = TauriSidecarRunner::new(app);
-    let timeout = if action.starts_with("vault.") {
-        DESKTOP_DATA_VAULT_TIMEOUT
-    } else {
-        DESKTOP_DATA_TIMEOUT
-    };
+    let timeout = desktop_data_timeout(&action);
     invoke_method_with_params_timeout(&runner, "desktop.data", Value::Object(args), timeout).await
 }
 
@@ -2668,6 +2675,17 @@ mod tests {
         assert!(run_budget >= Duration::from_secs(600));
         assert!(status_budget <= Duration::from_secs(30));
         assert!(run_budget > status_budget);
+    }
+
+    #[test]
+    fn only_vault_seal_and_restore_actions_get_the_long_desktop_budget() {
+        assert_eq!(desktop_data_timeout("vault.enable"), DESKTOP_DATA_VAULT_TIMEOUT);
+        assert_eq!(desktop_data_timeout("vault.unlock"), DESKTOP_DATA_VAULT_TIMEOUT);
+        assert_eq!(desktop_data_timeout("vault.lock"), DESKTOP_DATA_VAULT_TIMEOUT);
+        assert_eq!(desktop_data_timeout("vault.disable"), DESKTOP_DATA_VAULT_TIMEOUT);
+        // Read-only and unknown vault actions must not inherit the 900s budget.
+        assert_eq!(desktop_data_timeout("vault.status"), DESKTOP_DATA_TIMEOUT);
+        assert_eq!(desktop_data_timeout("vault.unknown"), DESKTOP_DATA_TIMEOUT);
     }
 
     #[test]
